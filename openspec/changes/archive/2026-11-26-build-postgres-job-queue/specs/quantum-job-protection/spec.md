@@ -1,0 +1,50 @@
+# Spec Delta
+
+## Purpose
+
+Protects stored job arguments from harvest-now-decrypt-later attacks and rejects tampered rows before a worker runs them.
+
+## ADDED Requirements
+
+### Requirement: Production profile
+The production profile MUST refuse to start unless an ML-KEM-768 decapsulation key (FIPS 203) and an ML-DSA-65 signing key (FIPS 204) are configured. Job data MUST NOT be wrapped or signed by RSA, or by an elliptic-curve algorithm as the sole algorithm.
+
+#### Scenario: Missing post-quantum key
+- **WHEN** the production profile is selected and either required key is absent
+- **THEN** the client fails to start and does not insert jobs
+
+#### Scenario: Dev profile allows plaintext
+- **WHEN** the dev profile is explicitly selected
+- **THEN** a job may be stored with plaintext arguments
+
+### Requirement: Argument confidentiality
+In production the system SHALL encrypt arguments before insert with a fresh AES-256-GCM key encapsulated to the configured ML-KEM key. The row MUST store algorithm identifiers, encapsulation ciphertext, and authenticated ciphertext, and MUST NOT store plaintext arguments.
+
+#### Scenario: Stored row hides arguments
+- **WHEN** a job is inserted in the production profile
+- **THEN** the database row has no plaintext arguments and a holder of the decapsulation key can recover the original arguments
+
+#### Scenario: Undecapsulatable job does not run
+- **WHEN** a worker cannot decapsulate a job's data key
+- **THEN** the worker does not execute the job and the failure is recorded
+
+### Requirement: Integrity signature
+In production the system SHALL sign the job identity and ciphertext with ML-DSA-65. A worker MUST NOT execute a job whose signature fails verification.
+
+#### Scenario: Tampered ciphertext is rejected
+- **WHEN** the stored ciphertext or signature is altered after insert
+- **THEN** the worker does not run the job and records a verification failure
+
+### Requirement: Algorithm agility
+Each protected job MUST record the encapsulation and signature parameter sets and key identifiers used at insert. Jobs already stored MUST keep verifying under those recorded keys. New inserts MUST use the current configured sets. ML-KEM-1024 MUST be a selectable encapsulation parameter set.
+
+#### Scenario: Rotation does not strand old jobs
+- **WHEN** the current encapsulation parameter set changes after a job was stored
+- **THEN** that job still decrypts with its recorded key and newer jobs use the new set
+
+### Requirement: Uniqueness without plaintext
+When uniqueness includes arguments, the system SHALL compare a keyed digest of the canonical arguments computed before encryption. The digest MUST NOT be reversible to the arguments.
+
+#### Scenario: Encrypted duplicates still conflict
+- **WHEN** two production jobs share a kind and canonical arguments under argument uniqueness
+- **THEN** the second insert conflicts even though the arguments are encrypted
