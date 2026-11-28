@@ -4,3 +4,4 @@ research/
 # macOS
 .DS_Store
 *.log
+coverage.out
