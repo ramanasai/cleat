@@ -40,6 +40,9 @@ func (c *Client) maintain(ctx context.Context) error {
 		if err := c.retain(ctx); err != nil {
 			return err
 		}
+		if err := c.releaseWaitingSequences(ctx); err != nil {
+			return err
+		}
 		c.mu.Lock()
 		c.lastHeavy = time.Now()
 		c.mu.Unlock()
@@ -77,20 +80,32 @@ func (c *Client) heavyDue() bool {
 	return c.lastHeavy.IsZero() || time.Since(c.lastHeavy) >= time.Second
 }
 
+// elect takes or renews the lease. Times come from the database clock unless
+// Config.Now is set, so a client whose own clock runs ahead cannot take a
+// lease that has not expired. The local lease deadline is measured on this
+// process's monotonic clock from before the request, so it never outlives
+// the lease the database recorded.
 func (c *Client) elect(ctx context.Context) (bool, error) {
-	now := c.now()
-	exp := now.Add(c.cfg.LeaseFor)
+	started := time.Now()
+	var now *time.Time
+	if !c.cfg.dbClock {
+		t := c.now()
+		now = &t
+	}
 	var id string
 	err := c.pool.QueryRow(ctx, `
+		WITH clock AS (
+			SELECT COALESCE($3::timestamptz, date_trunc('microseconds', clock_timestamp())) AS now
+		)
 		INSERT INTO cleat_leader (name, leader_id, elected_at, expires_at)
-		VALUES ($1, $2, $3, $4)
+		SELECT $1, $2, clock.now, clock.now + $4::bigint * interval '1 microsecond' FROM clock
 		ON CONFLICT (name) DO UPDATE SET
 			leader_id = EXCLUDED.leader_id,
 			elected_at = EXCLUDED.elected_at,
 			expires_at = EXCLUDED.expires_at
-		WHERE cleat_leader.expires_at < $3 OR cleat_leader.leader_id = $2
+		WHERE cleat_leader.expires_at < EXCLUDED.elected_at OR cleat_leader.leader_id = $2
 		RETURNING leader_id`,
-		c.cfg.LeaseName, c.id, now, exp,
+		c.cfg.LeaseName, c.id, now, c.cfg.LeaseFor.Microseconds(),
 	).Scan(&id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -105,6 +120,9 @@ func (c *Client) elect(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	c.setLeader(true)
+	c.mu.Lock()
+	c.leaseUntil = started.Add(c.cfg.LeaseFor)
+	c.mu.Unlock()
 	return true, nil
 }
 
@@ -149,11 +167,7 @@ func (c *Client) rescue(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	flows, err := c.rescueJobs(ctx, jobs, now)
-	if err != nil {
-		return err
-	}
-	return c.wakeFlows(ctx, flows)
+	return c.rescueJobs(ctx, jobs, now)
 }
 
 func (c *Client) stuckJobs(ctx context.Context, cutoff time.Time) ([]stuckJob, error) {
@@ -176,43 +190,74 @@ func (c *Client) stuckJobs(ctx context.Context, cutoff time.Time) ([]stuckJob, e
 	return jobs, rows.Err()
 }
 
-func (c *Client) rescueJobs(ctx context.Context, jobs []stuckJob, now time.Time) ([]int64, error) {
-	var flows []int64
+// rescueJobs rescues each stuck job in its own transaction. One failure does
+// not stop the rest. The first error is returned after every job was tried.
+func (c *Client) rescueJobs(ctx context.Context, jobs []stuckJob, now time.Time) error {
+	var first error
+	rescued := false
 	for _, job := range jobs {
-		flow, err := c.rescueOne(ctx, job, now)
-		if err != nil {
-			return nil, err
+		ok, err := c.rescueOne(ctx, job, now)
+		if err != nil && first == nil {
+			first = err
 		}
-		if flow != nil {
-			flows = append(flows, *flow)
-		}
+		rescued = rescued || ok
 	}
-	return flows, nil
+	if rescued {
+		c.poke()
+	}
+	return first
 }
 
-func (c *Client) rescueOne(ctx context.Context, job stuckJob, now time.Time) (*int64, error) {
+// rescueOne moves one stuck job and, when it is discarded, writes its
+// dead-letter copy and reconciles its workflow in the same transaction.
+func (c *Client) rescueOne(ctx context.Context, job stuckJob, now time.Time) (bool, error) {
 	state, key, finalized, err := rescueTarget(job, now)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	if _, err := c.pool.Exec(ctx, `
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	if job.workflowID != nil && state == StateDiscarded {
+		if err := lockWorkflow(ctx, tx, *job.workflowID); err != nil {
+			return false, err
+		}
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE cleat_job SET
 			state = $2::cleat_job_state,
 			scheduled_at = $3::timestamptz,
 			finalized_at = $4,
 			unique_key = $5,
-			errors = errors || jsonb_build_array(jsonb_build_object('at', $3::timestamptz, 'error', 'abandoned'))
-		WHERE id = $1 AND state = 'running'`,
-		job.id, state, now, finalized, key); err != nil {
-		return nil, err
+			errors = errors || jsonb_build_array(jsonb_build_object('at', $3::timestamptz, 'error', 'abandoned'::text))
+		WHERE id = $1 AND state = 'running' AND attempt = $6`,
+		job.id, state, now, finalized, key, job.attempt)
+	if err != nil {
+		return false, err
 	}
-	if state != StateDiscarded {
-		return nil, nil
+	// The job finished or was claimed again after the stuck scan, so leave it.
+	if tag.RowsAffected() != 1 {
+		return false, nil
 	}
-	if err := c.ensureDeadLetter(ctx, job.id); err != nil {
-		return nil, err
+	if state == StateDiscarded {
+		if err := c.deadLetterTx(ctx, tx, job.id); err != nil {
+			return false, err
+		}
+		if err := c.releaseSequence(ctx, tx, job.id); err != nil {
+			return false, err
+		}
+		if job.workflowID != nil {
+			if err := c.reconcileWorkflow(ctx, tx, *job.workflowID); err != nil {
+				return false, err
+			}
+		}
 	}
-	return job.workflowID, nil
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func rescueTarget(job stuckJob, now time.Time) (string, []byte, *time.Time, error) {
@@ -237,15 +282,6 @@ func uniqueMask(text *string) (uint8, error) {
 	return jobstate.Parse(*text)
 }
 
-func (c *Client) wakeFlows(ctx context.Context, flows []int64) error {
-	for _, id := range flows {
-		if err := c.reconcileAndWake(ctx, id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (c *Client) retain(ctx context.Context) error {
 	if !c.isLeader() {
 		return nil
@@ -256,7 +292,41 @@ func (c *Client) retain(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return c.retainWorkflows(ctx, now.Add(-c.cfg.CompletedRetention))
+}
+
+// retainWorkflows deletes finalized workflows that have no task rows left and
+// finalized before cutoff, together with their signals.
+func (c *Client) retainWorkflows(ctx context.Context, cutoff time.Time) error {
+	for {
+		var deleted int
+		err := c.pool.QueryRow(ctx, `
+			WITH gone AS (
+				DELETE FROM cleat_workflow
+				WHERE id IN (
+					SELECT w.id FROM cleat_workflow AS w
+					WHERE w.finalized_at < $1
+					  AND NOT EXISTS (SELECT 1 FROM cleat_job AS j WHERE j.workflow_id = w.id)
+					LIMIT $2
+				)
+				RETURNING id
+			),
+			signals AS (
+				DELETE FROM cleat_signal AS s USING gone WHERE s.workflow_id = gone.id
+				RETURNING 1
+			)
+			SELECT count(*) FROM gone`,
+			cutoff, retainBatch).Scan(&deleted)
+		if err != nil {
+			return err
+		}
+		if deleted < retainBatch {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 }
 
 func (c *Client) retainState(ctx context.Context, state string, now time.Time) error {
@@ -266,14 +336,42 @@ func (c *Client) retainState(ctx context.Context, state string, now time.Time) e
 	}
 	for _, name := range queues {
 		keep := c.retentionFor(name, state)
-		if _, err := c.pool.Exec(ctx, `
-			DELETE FROM cleat_job
-			WHERE state = $1::cleat_job_state AND queue = $2 AND finalized_at < $3`,
-			state, name, now.Add(-keep)); err != nil {
+		if err := c.retainQueue(ctx, state, name, now.Add(-keep)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// retainBatch bounds each delete so one pass never holds locks for long.
+const retainBatch = 5000
+
+// retainQueue deletes expired terminal rows in batches. A task of a workflow
+// that is still open is kept: its pending siblings read its state and output.
+func (c *Client) retainQueue(ctx context.Context, state, queue string, cutoff time.Time) error {
+	for {
+		tag, err := c.pool.Exec(ctx, `
+			DELETE FROM cleat_job
+			WHERE id IN (
+				SELECT j.id FROM cleat_job AS j
+				WHERE j.state = $1::cleat_job_state AND j.queue = $2 AND j.finalized_at < $3
+				  AND (j.workflow_id IS NULL OR NOT EXISTS (
+				      SELECT 1 FROM cleat_workflow AS w
+				      WHERE w.id = j.workflow_id AND w.finalized_at IS NULL
+				  ))
+				LIMIT $4
+			)`,
+			state, queue, cutoff, retainBatch)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() < retainBatch {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 }
 
 func (c *Client) queuesInState(ctx context.Context, state string) ([]string, error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -489,4 +490,133 @@ func ids(jobs []storedJob) []int64 {
 		out[i] = job.ID
 	}
 	return out
+}
+
+// A backlog must not drain at one batch per poll tick. A finished job lets the
+// producer fetch again right away.
+func TestBacklogDrainsFasterThanThePoll(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	var done atomic.Int32
+	workers := NewWorkers()
+	if err := workers.Add("quick", func(context.Context, *Job) error {
+		done.Add(1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// With a one-second poll and 4 workers, one batch per tick would take
+	// about 250 seconds for 1000 jobs.
+	client := newDev(t, Config{Workers: workers, PollInterval: time.Second, Queues: map[string]QueueConfig{DefaultQueue: {MaxWorkers: 4}}})
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO cleat_job (state, max_attempts, kind, queue, scheduled_at, args)
+		SELECT 'available', 1, 'quick', 'default', now(), '{}' FROM generate_series(1, 1000)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 20*time.Second, func() bool { return done.Load() == 1000 })
+}
+
+// After Pause returns, no new job starts on that queue until Resume, even
+// with a backlog and several clients.
+func TestPauseHoldsUnderLoad(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	var started atomic.Int64
+	var paused atomic.Bool
+	var leaked atomic.Int32
+	workers := NewWorkers()
+	if err := workers.Add("tick", func(context.Context, *Job) error {
+		if paused.Load() {
+			leaked.Add(1)
+		}
+		started.Add(1)
+		time.Sleep(2 * time.Millisecond)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Workers: workers, Queues: map[string]QueueConfig{DefaultQueue: {MaxWorkers: 4}}}
+	a, b := newDev(t, cfg), newDev(t, cfg)
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO cleat_job (state, max_attempts, kind, queue, scheduled_at, args)
+		SELECT 'available', 1, 'tick', 'default', now(), '{}' FROM generate_series(1, 3000)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*Client{a, b} {
+		if err := c.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, 10*time.Second, func() bool { return started.Load() > 200 })
+	if err := a.Pause(ctx, DefaultQueue); err != nil {
+		t.Fatal(err)
+	}
+	// Claims already in flight when Pause committed may still start.
+	time.Sleep(100 * time.Millisecond)
+	paused.Store(true)
+	time.Sleep(500 * time.Millisecond)
+	if n := leaked.Load(); n != 0 {
+		t.Fatalf("%d jobs started while paused", n)
+	}
+	paused.Store(false)
+	if err := b.Resume(ctx, DefaultQueue); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 20*time.Second, func() bool { return started.Load() == 3000 })
+}
+
+// Hooks fire once per stored outcome: one Error per failed attempt, one
+// Complete per committed completion, and none for a failing complete callback's
+// lost completion.
+func TestHooksFireOncePerOutcome(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	var mu sync.Mutex
+	errorsSeen := map[int64]int{}
+	completes := map[int64]int{}
+	hooks := &Hooks{
+		Error: func(_ context.Context, job *Job, _ error) {
+			mu.Lock()
+			errorsSeen[job.ID]++
+			mu.Unlock()
+		},
+		Complete: func(_ context.Context, job *Job) {
+			mu.Lock()
+			completes[job.ID]++
+			mu.Unlock()
+		},
+	}
+	workers := NewWorkers()
+	if err := workers.Add("twice", func(_ context.Context, job *Job) error {
+		if job.Attempt <= 2 {
+			return errors.New("not yet")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := workers.AddComplete("badcallback", func(context.Context, *Job) error { return nil },
+		func(context.Context, pgx.Tx, *Job) error { return errors.New("callback fails") }); err != nil {
+		t.Fatal(err)
+	}
+	client := newDev(t, Config{Workers: workers, Hooks: hooks, RetryDelay: func(int, error) time.Duration { return 10 * time.Millisecond }})
+	twice := mustInsert(t, ctx, client, "twice", []byte(`{}`), nil)
+	bad := mustInsert(t, ctx, client, "badcallback", []byte(`{}`), &InsertOpts{MaxAttempts: 1})
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitJobState(t, twice.ID, StateCompleted)
+	waitJobState(t, bad.ID, StateDiscarded)
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if errorsSeen[twice.ID] != 2 || completes[twice.ID] != 1 {
+		t.Errorf("twice: %d errors, %d completes; want 2 and 1", errorsSeen[twice.ID], completes[twice.ID])
+	}
+	if errorsSeen[bad.ID] != 1 || completes[bad.ID] != 0 {
+		t.Errorf("bad callback: %d errors, %d completes; want 1 and 0", errorsSeen[bad.ID], completes[bad.ID])
+	}
 }

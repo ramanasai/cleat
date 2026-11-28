@@ -70,7 +70,10 @@ func (c *Client) Insert(ctx context.Context, kind string, args []byte, opts *Ins
 	if c.cfg.Profile == ProfileProduction && (c.currentSigner() == nil || c.currentKEM() == nil) {
 		return nil, errors.New("cleat: production profile requires an ML-KEM decapsulation key and an ML-DSA-65 signing key")
 	}
-	spec, err := c.prepareInsert(kind, args, opts)
+	if err := c.publishRules(ctx); err != nil {
+		return nil, err
+	}
+	spec, err := c.prepareInsert(ctx, kind, args, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +112,10 @@ func (c *Client) InsertTx(ctx context.Context, tx pgx.Tx, kind string, args []by
 	if c.cfg.Profile == ProfileProduction && (c.currentSigner() == nil || c.currentKEM() == nil) {
 		return nil, errors.New("cleat: production profile requires an ML-KEM decapsulation key and an ML-DSA-65 signing key")
 	}
-	spec, err := c.prepareInsert(kind, args, opts)
+	if err := c.publishRules(ctx); err != nil {
+		return nil, err
+	}
+	spec, err := c.prepareInsert(ctx, kind, args, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -173,12 +179,16 @@ type insertSpec struct {
 	tags        []string
 }
 
-func (c *Client) prepareInsert(kind string, args []byte, opts *InsertOpts) (insertSpec, error) {
+func (c *Client) prepareInsert(ctx context.Context, kind string, args []byte, opts *InsertOpts) (insertSpec, error) {
 	if err := validKind(kind); err != nil {
 		return insertSpec{}, err
 	}
 	if opts == nil {
 		opts = &InsertOpts{}
+	}
+	if opts.Hold && opts.BatchID == "" && opts.workflowID == 0 {
+		// Only ReleaseBatch moves a held job, so without a batch it would stay pending forever.
+		return insertSpec{}, errors.New("cleat: Hold requires a BatchID")
 	}
 	queue, err := validQueue(opts.Queue)
 	if err != nil {
@@ -205,7 +215,7 @@ func (c *Client) prepareInsert(kind string, args []byte, opts *InsertOpts) (inse
 	if err != nil {
 		return insertSpec{}, err
 	}
-	partition, err := c.insertPartition(queue, canonical)
+	partition, err := c.insertPartition(ctx, queue, canonical)
 	if err != nil {
 		return insertSpec{}, err
 	}
@@ -257,14 +267,29 @@ func validKind(kind string) error {
 	if kind == "" || len(kind) >= 128 {
 		return fmt.Errorf("cleat: kind length must be 1..127")
 	}
+	if hasControl(kind) {
+		return fmt.Errorf("cleat: kind %q contains a control character", kind)
+	}
 	return nil
+}
+
+// hasControl reports a byte below 0x20 or 0x7f. The signed payload separates
+// kind and queue with newlines, so neither may contain one: otherwise a database
+// writer could move a newline from one field to the other and keep the signature.
+func hasControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func validQueue(queue string) (string, error) {
 	if queue == "" {
 		queue = DefaultQueue
 	}
-	if queue == "*" || len(queue) >= 128 {
+	if queue == "*" || len(queue) >= 128 || hasControl(queue) {
 		return "", fmt.Errorf("cleat: invalid queue %q", queue)
 	}
 	return queue, nil
@@ -306,8 +331,11 @@ func (c *Client) insertSchedule(opts *InsertOpts) (time.Time, string) {
 	return scheduled, state
 }
 
-func (c *Client) insertPartition(queue string, canonical []byte) ([]byte, error) {
-	rule := c.ruleFromConfig(queue)
+func (c *Client) insertPartition(ctx context.Context, queue string, canonical []byte) ([]byte, error) {
+	rule, err := c.insertRule(ctx, queue)
+	if err != nil {
+		return nil, err
+	}
 	if len(rule.byArgs) == 0 {
 		return nil, nil
 	}
@@ -375,6 +403,10 @@ func (c *Client) fingerprint(kind, queue string, canonical []byte, opts *UniqueO
 }
 
 func (c *Client) insertPlain(ctx context.Context, q db, spec insertSpec) (*InsertResult, error) {
+	spec, err := waitInSequence(ctx, q, spec)
+	if err != nil {
+		return nil, err
+	}
 	args := string(spec.canonical)
 	seq, batch, ephemeral, partition, workflow, task, signal, deps, failed, timeout, wake := spec.extras()
 	if !spec.unique {
@@ -407,6 +439,10 @@ func (c *Client) insertPlain(ctx context.Context, q db, spec insertSpec) (*Inser
 }
 
 func (c *Client) insertSealed(ctx context.Context, tx pgx.Tx, spec insertSpec) (*InsertResult, error) {
+	spec, err := waitInSequence(ctx, tx, spec)
+	if err != nil {
+		return nil, err
+	}
 	key := c.currentKEM()
 	if key == nil {
 		return nil, errors.New("cleat: production profile requires an ML-KEM decapsulation key and an ML-DSA-65 signing key")

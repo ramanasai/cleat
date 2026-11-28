@@ -37,3 +37,58 @@ func TestDurableScheduleCatchesUpOnce(t *testing.T) {
 		t.Fatalf("missed boundary inserted %d jobs", n)
 	}
 }
+
+// Leadership moves between two clients that share a durable schedule. No
+// occurrence is inserted twice: occurrences stay at least half an interval apart.
+func TestDurableScheduleAcrossHandovers(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	const every = 300 * time.Millisecond
+	cfg := Config{
+		InsertOnly: false,
+		LeaseFor:   600 * time.Millisecond,
+		Periodic:   []Periodic{{Name: "tick", Kind: "tick", Every: every, Durable: true}},
+		// No workers for "tick", so occurrences stay in the table to be counted.
+		Queues: map[string]QueueConfig{"other": {MaxWorkers: 1}},
+	}
+	a, b := newDev(t, cfg), newDev(t, cfg)
+	for _, c := range []*Client{a, b} {
+		if err := c.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 8 {
+		time.Sleep(700 * time.Millisecond)
+		c := []*Client{a, b}[i%2]
+		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := c.Stop(stopCtx); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if err := c.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := testPool.Query(ctx, `SELECT created_at FROM cleat_job WHERE kind = 'tick' ORDER BY created_at`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var times []time.Time
+	for rows.Next() {
+		var at time.Time
+		if err := rows.Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		times = append(times, at)
+	}
+	rows.Close()
+	if len(times) < 5 {
+		t.Fatalf("only %d occurrences in about 5.6s", len(times))
+	}
+	for i := 1; i < len(times); i++ {
+		if gap := times[i].Sub(times[i-1]); gap < every/2 {
+			t.Fatalf("occurrences %d and %d are %v apart, interval is %v", i-1, i, gap, every)
+		}
+	}
+	t.Logf("%d occurrences", len(times))
+}

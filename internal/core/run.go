@@ -34,7 +34,7 @@ func (c *Client) runJob(ep *epoch, job storedJob) {
 	}
 	handler := c.workers[job.Kind]
 	workCtx := context.WithValue(ep.workCtx, ckptKey{}, func(ctx context.Context, data []byte) error {
-		_, err := c.pool.Exec(ctx, `UPDATE cleat_job SET checkpoint = $2 WHERE id = $1 AND state = 'running'`, job.ID, data)
+		_, err := c.pool.Exec(ctx, `UPDATE cleat_job SET checkpoint = $2 WHERE id = $1 AND state = 'running' AND attempt = $3`, job.ID, data, job.Attempt)
 		return err
 	})
 	err = handler.work(workCtx, &job.Job)
@@ -76,6 +76,10 @@ func (c *Client) materialize(job storedJob) ([]byte, error) {
 	if job.sigKeyID == nil || job.sigParam == nil || *job.sigParam != ParamMLDSA65 {
 		return nil, failedVerify(nil)
 	}
+	// Insert never stores these, so a row that has them was edited in the database.
+	if hasControl(job.Kind) || hasControl(job.Queue) {
+		return nil, failedVerify(nil)
+	}
 	signer := c.signerByID(*job.sigKeyID)
 	if signer == nil {
 		return nil, failedVerify(nil)
@@ -115,10 +119,26 @@ func (c *Client) completeJob(ctx context.Context, job storedJob, complete func(c
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if job.WorkflowID != 0 {
+		if err := lockWorkflow(ctx, tx, job.WorkflowID); err != nil {
+			return err
+		}
+	}
 	if err := c.writeCompletion(ctx, tx, job); err != nil {
+		if errors.Is(err, errClaimLost) {
+			return nil
+		}
 		return err
 	}
+	if job.sequenced {
+		if err := c.releaseSequence(ctx, tx, job.ID); err != nil {
+			return err
+		}
+	}
 	if err := c.finishCompletion(ctx, tx, job, complete); err != nil {
+		if errors.Is(err, errCallbackFailed) {
+			return nil
+		}
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -139,12 +159,15 @@ func (c *Client) writeCompletion(ctx context.Context, tx pgx.Tx, job storedJob) 
 	tag, err := tx.Exec(ctx, `
 		UPDATE cleat_job
 		SET state = 'completed', finalized_at = $2, unique_key = $3, job_output = COALESCE($4::jsonb, job_output)
-		WHERE id = $1 AND state = 'running'`,
-		job.ID, c.now(), completedKey(job), output)
+		WHERE id = $1 AND state = 'running' AND attempt = $5`,
+		job.ID, c.now(), completedKey(job), output, job.Attempt)
 	if err != nil {
 		return err
 	}
-	return completionTag(ctx, tx, job.ID, tag.RowsAffected())
+	if tag.RowsAffected() != 1 {
+		return errClaimLost
+	}
+	return nil
 }
 
 func completedKey(job storedJob) []byte {
@@ -164,19 +187,13 @@ func jobOutput(raw []byte) (any, error) {
 	return string(raw), nil
 }
 
-func completionTag(ctx context.Context, tx pgx.Tx, id int64, rows int64) error {
-	if rows == 1 {
-		return nil
-	}
-	var state string
-	if err := tx.QueryRow(ctx, `SELECT state FROM cleat_job WHERE id = $1`, id).Scan(&state); err != nil {
-		return err
-	}
-	if state != StateRunning {
-		return nil
-	}
-	return fmt.Errorf("cleat: job %d was not running", id)
-}
+// errClaimLost means this worker no longer owns the row: it was cancelled,
+// rescued, or claimed again by a later attempt. The worker drops its result.
+var errClaimLost = errors.New("cleat: job is no longer held by this attempt")
+
+// errCallbackFailed means the complete callback failed and the job was
+// already recorded as a failed attempt, so the completion must not commit.
+var errCallbackFailed = errors.New("cleat: complete callback failed")
 
 func (c *Client) finishCompletion(ctx context.Context, tx pgx.Tx, job storedJob, complete func(context.Context, pgx.Tx, *Job) error) error {
 	if err := c.runComplete(ctx, tx, job, complete); err != nil {
@@ -191,7 +208,10 @@ func (c *Client) runComplete(ctx context.Context, tx pgx.Tx, job storedJob, comp
 	}
 	if err := complete(ctx, tx, &job.Job); err != nil {
 		_ = tx.Rollback(ctx)
-		return c.failJob(ctx, job, err)
+		if ferr := c.failJob(ctx, job, err); ferr != nil {
+			return ferr
+		}
+		return errCallbackFailed
 	}
 	return nil
 }
@@ -243,8 +263,8 @@ func (c *Client) snoozeJob(ctx context.Context, job storedJob, d time.Duration) 
 			scheduled_at = $2,
 			attempt = GREATEST(attempt - 1, 0),
 			unique_key = $3
-		WHERE id = $1 AND state = 'running'`,
-		job.ID, when, key)
+		WHERE id = $1 AND state = 'running' AND attempt = $4`,
+		job.ID, when, key, job.Attempt)
 	return err
 }
 
@@ -260,8 +280,8 @@ func (c *Client) requeueJob(ctx context.Context, job storedJob) error {
 			scheduled_at = $2,
 			attempt = GREATEST(attempt - 1, 0),
 			unique_key = $3
-		WHERE id = $1 AND state = 'running'`,
-		job.ID, now, key)
+		WHERE id = $1 AND state = 'running' AND attempt = $4`,
+		job.ID, now, key, job.Attempt)
 	return err
 }
 
@@ -278,26 +298,55 @@ func (c *Client) failJob(ctx context.Context, job storedJob, cause error) error 
 	} else if job.fingerprint != nil && jobstate.Holds(job.uniqueStates, StateRetryable) {
 		key = job.fingerprint
 	}
-	_, err := c.pool.Exec(ctx, `
+	// The state change, the dead-letter copy, and the workflow reconcile commit
+	// together, so a crash cannot leave a discarded job without them.
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if job.WorkflowID != 0 && discard {
+		if err := lockWorkflow(ctx, tx, job.WorkflowID); err != nil {
+			return err
+		}
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE cleat_job SET
 			state = $2::cleat_job_state,
 			scheduled_at = $3,
 			finalized_at = $4,
 			unique_key = $5,
 			errors = errors || jsonb_build_array(jsonb_build_object('at', $6::timestamptz, 'error', $7::text))
-		WHERE id = $1 AND state = 'running'`,
-		job.ID, state, scheduled, finalized, key, now, cause.Error())
+		WHERE id = $1 AND state = 'running' AND attempt = $8`,
+		job.ID, state, scheduled, finalized, key, now, cause.Error(), job.Attempt)
 	if err != nil {
 		return err
 	}
-	c.noteError(ctx, job.Job, cause)
-	if state == StateDiscarded && !errors.Is(cause, errVerify) {
-		if err := c.ensureDeadLetter(ctx, job.ID); err != nil {
+	if tag.RowsAffected() != 1 {
+		// Another attempt, a cancel, or a rescue owns the row now.
+		return nil
+	}
+	if discard && !errors.Is(cause, errVerify) {
+		if err := c.deadLetterTx(ctx, tx, job.ID); err != nil {
 			return err
 		}
 	}
-	if job.WorkflowID != 0 && state == StateDiscarded {
-		return c.reconcileAndWake(ctx, job.WorkflowID)
+	if discard && job.sequenced {
+		if err := c.releaseSequence(ctx, tx, job.ID); err != nil {
+			return err
+		}
+	}
+	if job.WorkflowID != 0 && discard {
+		if err := c.reconcileWorkflow(ctx, tx, job.WorkflowID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	c.noteError(ctx, job.Job, cause)
+	if discard {
+		c.poke()
 	}
 	return nil
 }

@@ -372,5 +372,7 @@ func (c *Client) insertPeriodic(ctx context.Context, item Periodic) error {
 func (c *Client) isLeader() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.leader
+	// A leader that could not renew in time stops acting as one, even before
+	// its next election attempt notices.
+	return c.leader && (!c.cfg.dbClock || time.Now().Before(c.leaseUntil))
 }

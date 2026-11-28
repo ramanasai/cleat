@@ -133,6 +133,19 @@ func (c *Client) Cancel(ctx context.Context, id int64) error {
 	defer tx.Rollback(ctx)
 	now := c.now()
 	var workflowID *int64
+	// Take the workflow lock before the task row, in the same order as completion.
+	err = tx.QueryRow(ctx, `SELECT workflow_id FROM cleat_job WHERE id = $1`, id).Scan(&workflowID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("cleat: job %d is not cancellable", id)
+	}
+	if err != nil {
+		return err
+	}
+	if workflowID != nil {
+		if err := lockWorkflow(ctx, tx, *workflowID); err != nil {
+			return err
+		}
+	}
 	err = tx.QueryRow(ctx, `
 		UPDATE cleat_job
 		SET state = 'cancelled', finalized_at = $2, unique_key = NULL
@@ -150,14 +163,18 @@ func (c *Client) Cancel(ctx context.Context, id int64) error {
 			return err
 		}
 	}
+	if err := c.releaseSequence(ctx, tx, id); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	if workflowID != nil {
-		c.poke()
-	}
+	c.poke()
 	return nil
 }
+
+// claimTimeout bounds one claim, which no longer stops when the client does.
+const claimTimeout = 10 * time.Second
 
 func (c *Client) fetchAndRun(ep *epoch, queue string) {
 	sem := c.sem[queue]
@@ -174,7 +191,13 @@ reserve:
 	if reserved == 0 {
 		return
 	}
-	jobs, err := c.lockJobs(ep.runCtx, queue, reserved)
+	// Stop cancels runCtx. A claim interrupted after Postgres committed it would
+	// report an error while its rows stay running with no worker, and rescue
+	// would later count them as abandoned. So a claim that has started runs to
+	// the end, bounded by its own timeout, and its jobs run as usual.
+	claimCtx, cancelClaim := context.WithTimeout(context.WithoutCancel(ep.runCtx), claimTimeout)
+	jobs, err := c.lockJobs(claimCtx, queue, reserved)
+	cancelClaim()
 	if err != nil {
 		for i := 0; i < reserved; i++ {
 			<-sem
@@ -188,12 +211,21 @@ reserve:
 	if len(jobs) == 0 {
 		return
 	}
+	// A fetch that filled every free slot suggests more work is waiting, so each
+	// finished job asks the producer to fetch again instead of waiting for the
+	// next poll tick.
+	more := len(jobs) == reserved
 	for _, job := range jobs {
 		ep.workerWG.Add(1)
 		go func() {
 			defer ep.workerWG.Done()
-			defer func() { <-sem }()
-			defer c.inflightAdd(job.slot, -1)
+			defer func() {
+				c.inflightAdd(job.slot, -1)
+				<-sem
+				if more {
+					c.poke()
+				}
+			}()
 			c.runJob(ep, job)
 		}()
 	}

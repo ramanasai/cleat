@@ -75,7 +75,7 @@ func (c *Client) CancelWorkflow(ctx context.Context, id int64) error {
 	}
 	defer tx.Rollback(ctx)
 	var finalized *time.Time
-	err = tx.QueryRow(ctx, `SELECT finalized_at FROM cleat_workflow WHERE id = $1`, id).Scan(&finalized)
+	err = tx.QueryRow(ctx, `SELECT finalized_at FROM cleat_workflow WHERE id = $1 FOR UPDATE`, id).Scan(&finalized)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("cleat: workflow %d not found", id)
 	}
@@ -154,9 +154,25 @@ func (c *Client) expireDeadlines(ctx context.Context) error {
 	return nil
 }
 
+// lockWorkflow takes the workflow row lock for the rest of tx. Every transaction
+// that reconciles a workflow holds it, so two reconciles of one workflow run one
+// after the other and the second sees what the first committed. A transaction
+// that also writes task rows takes this lock before it writes them.
+// A missing workflow row is not an error here.
+func lockWorkflow(ctx context.Context, tx pgx.Tx, id int64) error {
+	_, err := tx.Exec(ctx, `SELECT 1 FROM cleat_workflow WHERE id = $1 FOR UPDATE`, id)
+	return err
+}
+
+// reconcileWorkflow applies deadlines, cancellations, and promotions until
+// nothing changes, then finalizes the workflow when every task is terminal.
+// Each pass resolves at least one more dependency level, so the loop ends.
 func (c *Client) reconcileWorkflow(ctx context.Context, tx pgx.Tx, id int64) error {
+	if err := lockWorkflow(ctx, tx, id); err != nil {
+		return err
+	}
 	now := c.now()
-	for range 32 {
+	for {
 		expired, err := c.expireOneWorkflow(ctx, tx, id, now)
 		if err != nil {
 			return err
@@ -226,18 +242,37 @@ func (c *Client) cancelBlockedTasks(ctx context.Context, tx pgx.Tx, id int64, no
 			  AND task_name IS NOT NULL
 			  AND state IN ('cancelled', 'discarded')
 		),
-		doomed AS MATERIALIZED (
-			SELECT DISTINCT o.id
+		succeeded AS MATERIALIZED (
+			SELECT task_name
+			FROM cleat_job
+			WHERE workflow_id = $1
+			  AND task_name IS NOT NULL
+			  AND state = 'completed'
+		),
+		reasons AS (
+			-- A success dependency failed, so this task can never run.
+			SELECT o.id, 1 AS rank, 'dependency failed'::text AS reason
 			FROM open AS o
 			CROSS JOIN LATERAL unnest(o.depends_on) AS dep(name)
 			JOIN failed AS f ON f.task_name = dep.name
 			WHERE NOT (dep.name = ANY(o.after_failed))
+			UNION ALL
+			-- A failure dependency completed, so this fallback is not needed.
+			SELECT o.id, 2 AS rank, 'failure dependency completed'::text AS reason
+			FROM open AS o
+			CROSS JOIN LATERAL unnest(o.after_failed) AS fail(name)
+			JOIN succeeded AS s ON s.task_name = fail.name
+		),
+		doomed AS MATERIALIZED (
+			SELECT DISTINCT ON (id) id, reason
+			FROM reasons
+			ORDER BY id, rank
 		)
 		UPDATE cleat_job AS task
 		SET state = 'cancelled',
 			finalized_at = $2,
 			unique_key = NULL,
-			errors = errors || jsonb_build_array(jsonb_build_object('at', $2::timestamptz, 'error', 'dependency failed'::text))
+			errors = errors || jsonb_build_array(jsonb_build_object('at', $2::timestamptz, 'error', doomed.reason))
 		FROM doomed
 		WHERE task.id = doomed.id`, id, now)
 	if err != nil {

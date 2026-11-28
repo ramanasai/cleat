@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -29,6 +30,12 @@ func (r concRule) active() bool {
 	return r.global > 0 || r.local > 0
 }
 
+// partitioned reports whether the limit counts each kind or argument partition
+// separately, so one full partition does not mean the queue is full.
+func (r concRule) partitioned() bool {
+	return r.byKind || len(r.byArgs) > 0
+}
+
 // SetConcurrency stores a limit that every client reads for the queue.
 func (c *Client) SetConcurrency(ctx context.Context, queue string, rule Concurrency) error {
 	if queue == "" || queue == "*" || len(queue) >= 128 {
@@ -45,15 +52,16 @@ func (c *Client) SetConcurrency(ctx context.Context, queue string, rule Concurre
 	_, err := c.pool.Exec(ctx, `
 		INSERT INTO cleat_queue (
 			name, created_at, updated_at, concurrency_set, concurrency_global, concurrency_local,
-			concurrency_by_kind, concurrency_by_args
-		) VALUES ($1, $2, $2, true, $3, $4, $5, $6)
+			concurrency_by_kind, concurrency_by_args, concurrency_source
+		) VALUES ($1, $2, $2, true, $3, $4, $5, $6, 'api')
 		ON CONFLICT (name) DO UPDATE SET
 			updated_at = EXCLUDED.updated_at,
 			concurrency_set = true,
 			concurrency_global = EXCLUDED.concurrency_global,
 			concurrency_local = EXCLUDED.concurrency_local,
 			concurrency_by_kind = EXCLUDED.concurrency_by_kind,
-			concurrency_by_args = EXCLUDED.concurrency_by_args`,
+			concurrency_by_args = EXCLUDED.concurrency_by_args,
+			concurrency_source = 'api'`,
 		queue, now, rule.Global, rule.Local, rule.ByKind, args)
 	if err != nil {
 		return err
@@ -63,8 +71,98 @@ func (c *Client) SetConcurrency(ctx context.Context, queue string, rule Concurre
 		c.conc = map[string]Concurrency{}
 	}
 	c.conc[queue] = rule
+	delete(c.ruleCache, queue)
 	c.mu.Unlock()
 	return nil
+}
+
+// publishRules stores each QueueConfig.Concurrency rule on its queue row, so a
+// client that was built without that rule still enforces it. A rule set with
+// SetConcurrency is never replaced. A rule stored from config is replaced by
+// the config of the client that publishes next.
+func (c *Client) publishRules(ctx context.Context) error {
+	if c.rulesPublished.Load() {
+		return nil
+	}
+	now := c.now()
+	for name, q := range c.cfg.Queues {
+		if q.Concurrency == nil {
+			continue
+		}
+		rule := *q.Concurrency
+		args := rule.ByArgs
+		if args == nil {
+			args = []string{}
+		}
+		if _, err := c.pool.Exec(ctx, `
+			INSERT INTO cleat_queue (
+				name, created_at, updated_at, concurrency_set, concurrency_global, concurrency_local,
+				concurrency_by_kind, concurrency_by_args, concurrency_source
+			) VALUES ($1, $2, $2, true, $3, $4, $5, $6, 'config')
+			ON CONFLICT (name) DO UPDATE SET
+				updated_at = EXCLUDED.updated_at,
+				concurrency_set = true,
+				concurrency_global = EXCLUDED.concurrency_global,
+				concurrency_local = EXCLUDED.concurrency_local,
+				concurrency_by_kind = EXCLUDED.concurrency_by_kind,
+				concurrency_by_args = EXCLUDED.concurrency_by_args,
+				concurrency_source = 'config'
+			WHERE cleat_queue.concurrency_set = false OR cleat_queue.concurrency_source = 'config'`,
+			name, now, rule.Global, rule.Local, rule.ByKind, args); err != nil {
+			return err
+		}
+	}
+	c.mu.Lock()
+	c.ruleCache = nil
+	c.mu.Unlock()
+	c.rulesPublished.Store(true)
+	return nil
+}
+
+// ruleCacheFor is how long an insert trusts the stored rule it last read.
+const ruleCacheFor = time.Second
+
+type cachedRule struct {
+	rule concRule
+	at   time.Time
+}
+
+// insertRule is the rule an insert uses to capture partition fields: the
+// stored rule when one is set, otherwise this client's own config.
+func (c *Client) insertRule(ctx context.Context, queue string) (concRule, error) {
+	c.mu.Lock()
+	cached, ok := c.ruleCache[queue]
+	c.mu.Unlock()
+	if ok && time.Since(cached.at) < ruleCacheFor {
+		return cached.rule, nil
+	}
+	var set bool
+	var global, local *int
+	var byKind bool
+	var byArgs []string
+	err := c.pool.QueryRow(ctx, `
+		SELECT concurrency_set, concurrency_global, concurrency_local, concurrency_by_kind, concurrency_by_args
+		FROM cleat_queue WHERE name = $1`, queue).Scan(&set, &global, &local, &byKind, &byArgs)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return concRule{}, err
+	}
+	rule := c.ruleFromConfig(queue)
+	if err == nil && set {
+		rule = concRule{byKind: byKind, byArgs: byArgs}
+		if global != nil {
+			rule.global = *global
+		}
+		if local != nil {
+			rule.local = *local
+		}
+	}
+	c.mu.Lock()
+	if c.ruleCache == nil {
+		c.ruleCache = map[string]cachedRule{}
+	}
+	c.ruleCache[queue] = cachedRule{rule: rule, at: time.Now()}
+	c.mu.Unlock()
+	return rule, nil
 }
 
 func (c *Client) ruleFromConfig(queue string) concRule {

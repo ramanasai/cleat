@@ -2,7 +2,7 @@
 
 ## Schema
 
-`cleat.Migrate` applies embedded SQL. Applied versions are recorded in `cleat_migration`. Running it again is a no-op. Apply it before any client inserts or works.
+`cleat.Migrate` applies embedded SQL. Applied versions are recorded in `cleat_migration`. Running it again is a no-op. Apply it before any client inserts or works. Tables go into the first schema on the connection's `search_path`, so set `search_path` in the connection string to install somewhere other than `public`. Several processes may run `Migrate` at startup at the same time. They wait on an advisory lock and each version is applied once.
 
 | Version | What it adds |
 | --- | --- |
@@ -12,6 +12,9 @@
 | 4 | Workflow failure paths and per-task deadlines |
 | 5 | Unique index on workflow task names |
 | 6 | `tags` on `cleat_job`, a count check of at most 16, and a GIN index |
+| 7 | Partial indexes `cleat_job_due` for claiming and `cleat_job_finalized` for retention |
+| 8 | `concurrency_source` on `cleat_queue`: `api` for `SetConcurrency`, `config` for a rule stored from `QueueConfig` |
+| 9 | Partial indexes `cleat_job_sequence_open` on open sequence rows and `cleat_job_batch_pending` on pending batch members |
 
 | Relation | Role |
 | --- | --- |
@@ -41,7 +44,7 @@ Examples and the test harness use `sslmode=disable` for PostgreSQL on the same m
 
 Handlers are Go functions registered in-process. Another language can use the same database server. It does not call this module, and a production row is sealed and signed by a Go process.
 
-The fetch index is `cleat_job_fetch` on `(state, queue, priority, scheduled_at, id)`. Active uniqueness keys use a partial unique index, `cleat_job_unique_key`, where `unique_key` is not null. Partial indexes `cleat_job_sequence`, `cleat_job_workflow`, `cleat_job_batch`, `cleat_job_dead_letter`, and `cleat_job_deadline` cover rows that use those features. `cleat_job_task` is unique on `(workflow_id, task_name)` for workflow tasks, so a dependency lookup is one index read.
+Each claim runs in its own transaction with `SET LOCAL jit = off`. The planner overestimates the claim query's cost, and with JIT on, Postgres spent about 340ms compiling a query that runs in well under a millisecond. That capped each producer at two or three claims a second. The setting applies only to that transaction, not to the rest of the pool. Claiming reads `cleat_job_due`, on `(queue, priority, scheduled_at, id)` for rows that are `available`, `scheduled`, or `retryable`, in claim order, and stops at the batch size instead of sorting the whole backlog. Retention reads `cleat_job_finalized`, on `(state, queue, finalized_at)` for terminal rows. The claim's sequence check reads `cleat_job_sequence_open`, which holds only open sequence rows, so finished history does not slow it. Before version 9 the planner could scan the primary key backwards through every older row for that check; a 15-minute stress run reached claims of 10 seconds. Versions 7 and 9 build their indexes without `CONCURRENTLY`, so on a large existing table, run it at a quiet time. The older `cleat_job_fetch` on `(state, queue, priority, scheduled_at, id)` is kept. Active uniqueness keys use a partial unique index, `cleat_job_unique_key`, where `unique_key` is not null. Partial indexes `cleat_job_sequence`, `cleat_job_workflow`, `cleat_job_batch`, `cleat_job_dead_letter`, and `cleat_job_deadline` cover rows that use those features. `cleat_job_task` is unique on `(workflow_id, task_name)` for workflow tasks, so a dependency lookup is one index read.
 
 These columns are stored in the clear in both profiles: `job_output`, `checkpoint`, `partition_args`, signal `payload`, and the `args` of a durable schedule. `sequence_key` is an HMAC-SHA256 keyed by the uniqueness key, not ciphertext. A sequence row written before that change used an unkeyed SHA-256 and does not group with a new row. Production `args` stay null; the sealed bytes live in the envelope columns from version 2.
 
@@ -49,7 +52,7 @@ Kind, queue, and lease name must be shorter than 128 characters. Priority is 1 t
 
 ## Leader
 
-Maintenance runs on one client at a time. The lease row lives in `cleat_leader` under `Config.LeaseName` (`default` when empty). The holder renews `expires_at` by `LeaseFor` (default 10s) after a third of that lease has passed. A client that does not hold the lease tries again at most once a second. When the lease is expired, another working client can take it. Rescue and retention run at most once a second. Deadline checks stay on the poll.
+Maintenance runs on one client at a time. The lease row lives in `cleat_leader` under `Config.LeaseName` (`default` when empty). The holder renews `expires_at` by `LeaseFor` (default 10s) after a third of that lease has passed. Lease times come from the database clock, so a client whose own clock is wrong cannot take a lease that is still live. A holder also tracks the lease on its own monotonic clock and stops rescuing, retaining, and inserting periodic jobs once `LeaseFor` passes without a successful renewal, even if it has not yet noticed another leader. `Config.Now`, when set, replaces both clocks; it is meant for tests. A client that does not hold the lease tries again at most once a second. When the lease is expired, another working client can take it. Rescue and retention run at most once a second. Deadline checks stay on the poll.
 
 Only the leader rescues stuck jobs, deletes expired rows, and inserts periodic jobs. Insert-only clients do not elect and do not listen. Losing the lease clears that client's in-memory periodic clocks. Durable schedules keep `next_run` in `cleat_periodic_schedule`, so the next leader still sees it.
 
@@ -57,9 +60,11 @@ Only the leader rescues stuck jobs, deletes expired rows, and inserts periodic j
 
 ## Rescue and retention
 
-A job still `running` with `attempted_at` older than `RescueAfter` (default 5 minutes) is taken back by the leader. The attempt already counted when the job was claimed. The error `abandoned` is appended. If attempts remain, the job becomes `retryable` and due immediately. If the attempt limit is exhausted, it is discarded.
+A job still `running` with `attempted_at` older than `RescueAfter` (default 5 minutes) is taken back by the leader. The attempt already counted when the job was claimed. The error `abandoned` is appended. If attempts remain, the job becomes `retryable` and due immediately. If the attempt limit is exhausted, it is discarded. Rescue leaves a job alone if it completed or was claimed again after the leader found it.
 
-Retention deletes terminal rows whose `finalized_at` is older than the horizon:
+There is no heartbeat, so a handler that is slow but alive is rescued the same way as a dead one. A second worker may then run the job while the first is still going. When the first worker finishes, its result is dropped because the job now carries a newer attempt number. Set `RescueAfter` above your slowest handler.
+
+Retention deletes terminal rows whose `finalized_at` is older than the horizon, in batches of 5000 so one pass does not hold locks for long. A task of a workflow that is still open is kept until the workflow finalizes, because its pending siblings read its state and output:
 
 | State | Default |
 | --- | --- |
@@ -69,7 +74,7 @@ Retention deletes terminal rows whose `finalized_at` is older than the horizon:
 
 `pending` is not deleted. Uniqueness still sees a completed job until its row is deleted, so a short completed horizon is what allows the same unique job to be inserted again.
 
-A positive retention duration on `QueueConfig` replaces the matching client-wide horizon for that queue. A discarded job is copied onto `Config.DeadLetterQueue` when that name is set. The copy has one attempt. A production copy is signed again because the signature includes the new id.
+A positive retention duration on `QueueConfig` replaces the matching client-wide horizon for that queue. A discarded job is copied onto `Config.DeadLetterQueue` when that name is set. The discard, the copy, and the workflow update commit in one transaction, so a crash cannot leave a discarded job without its copy. The copy has one attempt and notifies `cleat_wake`. A production copy is signed again because the signature includes the new id.
 
 ## Defaults
 
@@ -95,7 +100,7 @@ Each client draws a random 16-byte id. Claimed jobs append that id to `attempted
 
 ## Wake
 
-Workers listen on `cleat_wake`. A transaction that makes a job `available` calls `pg_notify` on that channel, and the notice is delivered on commit. `Resume` notifies as well. Each working client holds one pool connection for the listener until `Stop`. A future `scheduled_at` does not notify. The poll remains the way those jobs become visible, and the way a notice is recovered when it was sent before any client was listening.
+Workers listen on `cleat_wake`. A transaction that makes a job `available` calls `pg_notify` on that channel, and the notice is delivered on commit. `Resume` notifies as well. Each working client holds one pool connection for the listener until `Stop`. If that connection drops (a server restart, a proxy idle timeout), the listener reconnects with a backoff from 50ms up to 5s, and fetches once after it reconnects to catch notices sent in between. On the way out it runs `UNLISTEN *` before returning the connection to the pool, or closes it if that fails. A future `scheduled_at` does not notify. The poll remains the way those jobs become visible, and the way a notice is recovered when it was sent before any client was listening.
 
 ## Several processes
 

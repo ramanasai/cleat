@@ -111,3 +111,11 @@ func assertGatedPending(t *testing.T, ctx context.Context, flow int64) {
 		t.Fatalf("gated state %s", gated)
 	}
 }
+
+func TestSignalToUnknownWorkflowFails(t *testing.T) {
+	reset(t)
+	client := newDev(t, Config{})
+	if err := client.Signal(context.Background(), 987654321, "go", nil); err == nil {
+		t.Fatal("signal to a missing workflow was accepted")
+	}
+}

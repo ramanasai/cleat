@@ -121,7 +121,12 @@ type Config struct {
 	Signers       []*Signer
 	CurrentSigner string
 	Rand          io.Reader
-	Now           func() time.Time
+	// Now replaces the clock, for tests. When it is nil the leader lease is
+	// timed by the database clock, so clients on machines with skewed clocks
+	// still agree on when a lease expires.
+	Now func() time.Time
+	// dbClock is true when Now was not set.
+	dbClock bool
 	// RetryDelay replaces the default attempt^4 wait. Nil keeps that wait.
 	RetryDelay RetryDelay
 	// Hooks observes inserts, handler errors, and successful completions.
@@ -239,6 +244,10 @@ type Client struct {
 	periodic []parsedPeriodic
 	inflight map[string]int
 	conc     map[string]Concurrency
+	// ruleCache holds the stored concurrency rule an insert last read, per queue.
+	ruleCache map[string]cachedRule
+	// rulesPublished is set once this client's QueueConfig rules are stored.
+	rulesPublished atomic.Bool
 
 	mu           sync.Mutex
 	leader       bool
@@ -246,6 +255,7 @@ type Client struct {
 	lastPeriodic []time.Time
 	ranStart     []bool
 	lastElect    time.Time
+	leaseUntil   time.Time
 	lastHeavy    time.Time
 
 	lifeMu sync.Mutex
@@ -343,6 +353,7 @@ func prepareConfig(cfg Config) (Config, error) {
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+		cfg.dbClock = true
 	}
 	if !cfg.InsertOnly && len(cfg.Queues) == 0 {
 		cfg.Queues = map[string]QueueConfig{DefaultQueue: {MaxWorkers: 100}}
@@ -562,6 +573,16 @@ func (c *Client) Start(ctx context.Context) error {
 	if c.cfg.InsertOnly {
 		return nil
 	}
+	// A run whose Start context was cancelled has stopped fetching but still
+	// counts as running. Finish stopping it, so this Start begins a new run.
+	c.lifeMu.Lock()
+	stale := c.life == lifeRunning && c.ep != nil && c.ep.runCtx.Err() != nil
+	c.lifeMu.Unlock()
+	if stale {
+		if err := c.Stop(ctx); err != nil {
+			return err
+		}
+	}
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
 	if c.life == lifeRunning {
@@ -569,6 +590,9 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 	if c.life == lifeStopping {
 		return errors.New("cleat: client is stopping")
+	}
+	if err := c.publishRules(ctx); err != nil {
+		return err
 	}
 	ep := &epoch{}
 	ep.runCtx, ep.runCancel = context.WithCancel(ctx)

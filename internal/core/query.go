@@ -149,7 +149,7 @@ func (c *Client) List(ctx context.Context, opts *ListOpts) ([]Record, error) {
 
 // Retry puts a discarded job back to available, clears its attempt count, and
 // restores a uniqueness key when that state still holds one. The error history
-// stays on the row.
+// stays on the row. A workflow task cannot be retried.
 func (c *Client) Retry(ctx context.Context, id int64) error {
 	key, err := c.retryKey(ctx, id)
 	if err != nil {
@@ -181,13 +181,20 @@ func (c *Client) Retry(ctx context.Context, id int64) error {
 	return err
 }
 
-// Wait blocks until the job is completed, cancelled, or discarded.
+// Wait blocks until the job is completed, cancelled, or discarded. An
+// ephemeral job outside a workflow is deleted when it completes, so once Wait
+// has seen such a job, its disappearance reports completed.
 func (c *Client) Wait(ctx context.Context, id int64) (string, error) {
+	seenEphemeral := false
 	for {
-		state, err := c.jobState(ctx, id)
+		state, ephemeral, err := c.jobState(ctx, id)
+		if errors.Is(err, errJobNotFound) && seenEphemeral {
+			return StateCompleted, nil
+		}
 		if err != nil {
 			return "", err
 		}
+		seenEphemeral = ephemeral
 		if terminalState(state) {
 			return state, nil
 		}
@@ -201,13 +208,19 @@ func (c *Client) Wait(ctx context.Context, id int64) (string, error) {
 	}
 }
 
-func (c *Client) jobState(ctx context.Context, id int64) (string, error) {
+var errJobNotFound = errors.New("cleat: job was not found")
+
+// jobState returns the state and whether the row is deleted on completion:
+// ephemeral and not part of a workflow.
+func (c *Client) jobState(ctx context.Context, id int64) (string, bool, error) {
 	var state string
-	err := c.pool.QueryRow(ctx, `SELECT state::text FROM cleat_job WHERE id = $1`, id).Scan(&state)
+	var ephemeral bool
+	err := c.pool.QueryRow(ctx, `
+		SELECT state::text, ephemeral AND workflow_id IS NULL FROM cleat_job WHERE id = $1`, id).Scan(&state, &ephemeral)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", fmt.Errorf("cleat: job %d was not found", id)
+		return "", false, fmt.Errorf("%w: %d", errJobNotFound, id)
 	}
-	return state, err
+	return state, ephemeral, err
 }
 
 func terminalState(state string) bool {
@@ -223,14 +236,20 @@ func (c *Client) retryKey(ctx context.Context, id int64) ([]byte, error) {
 	var state string
 	var fingerprint []byte
 	var maskText *string
+	var workflowID *int64
 	err := c.pool.QueryRow(ctx, `
-		SELECT state::text, unique_fingerprint, unique_states::text
-		FROM cleat_job WHERE id = $1`, id).Scan(&state, &fingerprint, &maskText)
+		SELECT state::text, unique_fingerprint, unique_states::text, workflow_id
+		FROM cleat_job WHERE id = $1`, id).Scan(&state, &fingerprint, &maskText, &workflowID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("cleat: job %d was not found", id)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if workflowID != nil {
+		// Its dependents were already cancelled or released, and its workflow may be
+		// finalized, so running it again would not restore the workflow.
+		return nil, fmt.Errorf("cleat: job %d is a workflow task; insert a new workflow instead of retrying it", id)
 	}
 	if state != StateDiscarded {
 		return nil, fmt.Errorf("cleat: job %d is not discarded", id)

@@ -27,6 +27,9 @@ type storedJob struct {
 	ephemeral     bool
 	workflowRef   *int64
 	taskRef       *string
+	// sequenced is true when the job has a sequence key, so finishing it may
+	// release the next job in that sequence.
+	sequenced bool
 }
 
 func (c *Client) lockJobs(ctx context.Context, queue string, limit int) ([]storedJob, error) {
@@ -50,9 +53,32 @@ func workerKinds(workers map[string]registered) []string {
 	return kinds
 }
 
-func (c *Client) lockPlainOrSlow(ctx context.Context, queue string, kinds []string, limit int, now time.Time, tags []string) ([]storedJob, error) {
-	jobs, blocked, limited, err := c.claimPlain(ctx, c.pool, queue, kinds, limit, now, tags)
+// beginClaim opens the transaction a claim runs in, with JIT compilation off.
+// The planner overestimates the claim query's cost, so with JIT on, Postgres
+// spends hundreds of milliseconds compiling a query that runs in well under one.
+func (c *Client) beginClaim(ctx context.Context) (pgx.Tx, error) {
+	tx, err := c.pool.Begin(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL jit = off`); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	return tx, nil
+}
+
+func (c *Client) lockPlainOrSlow(ctx context.Context, queue string, kinds []string, limit int, now time.Time, tags []string) ([]storedJob, error) {
+	tx, err := c.beginClaim(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	jobs, blocked, limited, err := c.claimPlain(ctx, tx, queue, kinds, limit, now, tags)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	if limited {
@@ -121,7 +147,7 @@ func (s *claimSeat) releaseAll() {
 }
 
 func (c *Client) lockSlow(ctx context.Context, queue string, kinds []string, limit int, now time.Time, tags []string) ([]storedJob, error) {
-	tx, err := c.pool.Begin(ctx)
+	tx, err := c.beginClaim(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -135,14 +161,38 @@ func (c *Client) lockSlow(ctx context.Context, queue string, kinds []string, lim
 			return nil, err
 		}
 	}
-	ids, err := c.lockCandidates(ctx, tx, queue, kinds, limit, now, tags)
-	if err != nil {
-		return nil, err
-	}
-	jobs, seat, err := c.claimCandidates(ctx, tx, queue, ids, rule, now)
-	if err != nil {
-		seat.releaseAll()
-		return nil, err
+	seat := &claimSeat{c: c}
+	tally := &claimTally{}
+	var jobs []storedJob
+	var skip skipSet
+	// A partitioned rule can leave the first rows all in full partitions. Look
+	// again past those rows and partitions, so one busy tenant or kind does not
+	// block the others behind it.
+	for round := 0; round < maxClaimRounds && len(jobs) < limit; round++ {
+		ids, err := c.lockCandidates(ctx, tx, queue, kinds, limit-len(jobs), now, tags, rule, &skip)
+		if err != nil {
+			seat.releaseAll()
+			return nil, err
+		}
+		if len(ids) == 0 {
+			break
+		}
+		got, refused, err := c.claimCandidates(ctx, tx, queue, ids, rule, now, seat, tally)
+		if err != nil {
+			seat.releaseAll()
+			return nil, err
+		}
+		jobs = append(jobs, got...)
+		if len(refused) == 0 || !rule.partitioned() {
+			break
+		}
+		for _, item := range ids {
+			skip.ids = append(skip.ids, item.id)
+		}
+		for _, item := range refused {
+			skip.kinds = append(skip.kinds, item.kind)
+			skip.parts = append(skip.parts, item.partition)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		seat.releaseAll()
@@ -151,7 +201,23 @@ func (c *Client) lockSlow(ctx context.Context, queue string, kinds []string, lim
 	return jobs, nil
 }
 
-func (c *Client) lockCandidates(ctx context.Context, tx pgx.Tx, queue string, kinds []string, limit int, now time.Time, tags []string) ([]candidate, error) {
+// maxClaimRounds bounds how many times one claim looks past full partitions.
+const maxClaimRounds = 8
+
+// skipSet holds rows already looked at in this claim and partitions found full.
+// kinds[i] and parts[i] describe one full partition.
+type skipSet struct {
+	ids   []int64
+	kinds []string
+	parts []string
+}
+
+func (c *Client) lockCandidates(ctx context.Context, tx pgx.Tx, queue string, kinds []string, limit int, now time.Time, tags []string, rule concRule, skip *skipSet) ([]candidate, error) {
+	if skip.ids == nil {
+		skip.ids = []int64{}
+		skip.kinds = []string{}
+		skip.parts = []string{}
+	}
 	rows, err := tx.Query(ctx, `
 		SELECT id, kind, coalesce(partition_args, '{}'::jsonb)::text, unique_fingerprint IS NOT NULL
 		FROM cleat_job
@@ -167,7 +233,7 @@ func (c *Client) lockCandidates(ctx context.Context, tx pgx.Tx, queue string, ki
 		      sequence_key IS NULL OR NOT EXISTS (
 		          SELECT 1 FROM cleat_job earlier
 		          WHERE earlier.sequence_key = cleat_job.sequence_key
-		            AND earlier.id < cleat_job.id
+		            AND (earlier.sequence_key, earlier.id) < (cleat_job.sequence_key, cleat_job.id)
 		            AND earlier.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')
 		      )
 		  )
@@ -178,10 +244,16 @@ func (c *Client) lockCandidates(ctx context.Context, tx pgx.Tx, queue string, ki
 		      )
 		  )
 		  AND (cardinality($5::text[]) = 0 OR tags && $5::text[])
+		  AND NOT (id = ANY($6::bigint[]))
+		  AND NOT EXISTS (
+		      SELECT 1 FROM unnest($7::text[], $8::text[]) AS full_part(kind, part)
+		      WHERE (NOT $9::bool OR full_part.kind = cleat_job.kind)
+		        AND (NOT $10::bool OR full_part.part = coalesce(cleat_job.partition_args, '{}'::jsonb)::text)
+		  )
 		ORDER BY priority, scheduled_at, id
 		LIMIT $4
 		FOR UPDATE SKIP LOCKED`,
-		queue, now, kinds, limit, tags)
+		queue, now, kinds, limit, tags, skip.ids, skip.kinds, skip.parts, rule.byKind, len(rule.byArgs) > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -197,31 +269,33 @@ func (c *Client) lockCandidates(ctx context.Context, tx pgx.Tx, queue string, ki
 	return ids, rows.Err()
 }
 
-func (c *Client) claimCandidates(ctx context.Context, tx pgx.Tx, queue string, ids []candidate, rule concRule, now time.Time) ([]storedJob, *claimSeat, error) {
-	seat := &claimSeat{c: c}
-	tally := &claimTally{}
+// claimCandidates claims the admitted candidates and returns the ones a
+// concurrency limit refused.
+func (c *Client) claimCandidates(ctx context.Context, tx pgx.Tx, queue string, ids []candidate, rule concRule, now time.Time, seat *claimSeat, tally *claimTally) ([]storedJob, []candidate, error) {
 	var jobs []storedJob
+	var refused []candidate
 	for _, item := range ids {
-		job, ok, err := c.claimCandidate(ctx, tx, queue, item, rule, now, seat, tally)
+		slot, admitted, err := c.admit(ctx, tx, queue, item.kind, item.partition, rule, tally)
 		if err != nil {
-			return nil, seat, err
+			return nil, nil, err
+		}
+		if !admitted {
+			refused = append(refused, item)
+			continue
+		}
+		job, ok, err := c.claimCandidate(ctx, tx, item, slot, now, seat)
+		if err != nil {
+			return nil, nil, err
 		}
 		if ok {
 			tally.add(job.slot)
 			jobs = append(jobs, job)
 		}
 	}
-	return jobs, seat, nil
+	return jobs, refused, nil
 }
 
-func (c *Client) claimCandidate(ctx context.Context, tx pgx.Tx, queue string, item candidate, rule concRule, now time.Time, seat *claimSeat, tally *claimTally) (storedJob, bool, error) {
-	slot, ok, err := c.admit(ctx, tx, queue, item.kind, item.partition, rule, tally)
-	if err != nil {
-		return storedJob{}, false, err
-	}
-	if !ok {
-		return storedJob{}, false, nil
-	}
+func (c *Client) claimCandidate(ctx context.Context, tx pgx.Tx, item candidate, slot string, now time.Time, seat *claimSeat) (storedJob, bool, error) {
 	seat.take(slot)
 	if !item.unique {
 		return c.claimPlainRow(ctx, tx, item.id, now, seat)
@@ -298,7 +372,7 @@ func (c *Client) claimPlain(ctx context.Context, q db, queue string, kinds []str
 			      sequence_key IS NULL OR NOT EXISTS (
 			          SELECT 1 FROM cleat_job earlier
 			          WHERE earlier.sequence_key = cleat_job.sequence_key
-			            AND earlier.id < cleat_job.id
+			            AND (earlier.sequence_key, earlier.id) < (cleat_job.sequence_key, cleat_job.id)
 			            AND earlier.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')
 			      )
 			  )
@@ -335,7 +409,8 @@ func (c *Client) claimPlain(ctx context.Context, q db, queue string, kinds []str
 				j.kem_param, j.kem_key_id, j.kem_ciphertext,
 				j.sig_param, j.sig_key_id, j.signature,
 				j.unique_fingerprint, j.unique_states::text,
-				j.checkpoint, j.workflow_id, j.task_name, j.depends_on, j.ephemeral, j.tags
+				j.checkpoint, j.workflow_id, j.task_name, j.depends_on, j.ephemeral, j.tags,
+				j.sequence_key IS NOT NULL AS sequenced
 		)
 		SELECT updated.id, updated.kind, updated.queue, updated.priority, updated.attempt, updated.max_attempts, updated.scheduled_at,
 			updated.args, updated.args_ciphertext, updated.args_nonce, updated.args_digest,
@@ -343,7 +418,7 @@ func (c *Client) claimPlain(ctx context.Context, q db, queue string, kinds []str
 			updated.sig_param, updated.sig_key_id, updated.signature,
 			updated.unique_fingerprint, updated.unique_states,
 			updated.checkpoint, updated.workflow_id, updated.task_name, updated.depends_on, updated.ephemeral, updated.tags,
-			blocked.n, (SELECT active FROM gated)
+			updated.sequenced, blocked.n, (SELECT active FROM gated)
 		FROM (SELECT count(*)::int AS n FROM ranked WHERE uniq) AS blocked
 		LEFT JOIN updated ON true`,
 		queue, now, kinds, limit, now, c.id, tags)
@@ -383,7 +458,7 @@ func scanClaimed(rows pgx.Rows) (storedJob, bool, bool, bool, error) {
 	var args, ciphertext, nonce, digest, kemCiphertext, signature, fingerprint, checkpoint []byte
 	var workflowID *int64
 	var dependsOn, tags []string
-	var ephemeral *bool
+	var ephemeral, sequenced *bool
 	var blockedN int
 	var gate bool
 	if err := rows.Scan(
@@ -393,7 +468,7 @@ func scanClaimed(rows pgx.Rows) (storedJob, bool, bool, bool, error) {
 		&sigParam, &sigKeyID, &signature,
 		&fingerprint, &maskText,
 		&checkpoint, &workflowID, &taskName, &dependsOn, &ephemeral, &tags,
-		&blockedN, &gate,
+		&sequenced, &blockedN, &gate,
 	); err != nil {
 		return storedJob{}, false, false, false, err
 	}
@@ -416,6 +491,7 @@ func scanClaimed(rows pgx.Rows) (storedJob, bool, bool, bool, error) {
 		maskText:      maskText,
 		dependsOn:     dependsOn,
 		workflowRef:   workflowID,
+		sequenced:     sequenced != nil && *sequenced,
 		taskRef:       taskName,
 	}
 	job.ID = *id
@@ -476,7 +552,8 @@ func (c *Client) markRunning(ctx context.Context, tx pgx.Tx, id int64, now time.
 			kem_param, kem_key_id, kem_ciphertext,
 			sig_param, sig_key_id, signature,
 			unique_fingerprint, unique_states::text,
-			checkpoint, workflow_id, task_name, depends_on, ephemeral, tags`,
+			checkpoint, workflow_id, task_name, depends_on, ephemeral, tags,
+			sequence_key IS NOT NULL`,
 		id, now, c.id,
 	).Scan(
 		&job.ID, &job.Kind, &job.Queue, &job.Priority, &job.Attempt, &job.MaxAttempts, &job.ScheduledAt,
@@ -485,6 +562,7 @@ func (c *Client) markRunning(ctx context.Context, tx pgx.Tx, id int64, now time.
 		&job.sigParam, &job.sigKeyID, &job.signature,
 		&job.fingerprint, &job.maskText,
 		&job.Checkpoint, &job.workflowRef, &job.taskRef, &job.dependsOn, &job.ephemeral, &job.Tags,
+		&job.sequenced,
 	)
 	if err != nil {
 		return storedJob{}, err
@@ -515,6 +593,9 @@ func (c *Client) discardConflict(ctx context.Context, tx pgx.Tx, id int64, now t
 		WHERE id = $1 AND state <> 'discarded'`,
 		id, now, uniqueRetryConflictText)
 	if err != nil {
+		return err
+	}
+	if err := c.releaseSequence(ctx, tx, id); err != nil {
 		return err
 	}
 	return c.deadLetterTx(ctx, tx, id)

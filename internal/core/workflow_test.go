@@ -140,3 +140,66 @@ func TestWorkflowTaskDeadline(t *testing.T) {
 		return got["slow"] == StateDiscarded && got["next"] == StateCancelled && !status.Open
 	})
 }
+
+// Retrying one task cannot restore a workflow whose dependents already moved on.
+func TestRetryRejectsWorkflowTask(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	client := newDev(t, Config{})
+	flow, err := client.InsertWorkflow(ctx, []WorkflowTask{{Name: "only", Kind: "step"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := testPool.QueryRow(ctx, `
+		UPDATE cleat_job SET state = 'discarded', finalized_at = now()
+		WHERE workflow_id = $1 RETURNING id`, flow.ID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Retry(ctx, id); err == nil {
+		t.Fatal("Retry accepted a workflow task")
+	}
+	if state, _, _, _ := jobRow(t, id); state != StateDiscarded {
+		t.Fatalf("task state %s", state)
+	}
+}
+
+// A task's timeout starts when it becomes eligible. A task still waiting for
+// its signal is not discarded, and once signalled it can still time out.
+func TestTimeoutWaitsForEligibility(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	release := make(chan struct{})
+	defer close(release)
+	workers := NewWorkers()
+	if err := workers.Add("hang", func(ctx context.Context, job *Job) error {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client := newDev(t, Config{Workers: workers})
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	flow, err := client.InsertWorkflow(ctx, []WorkflowTask{
+		{Name: "gated", Kind: "hang", WaitSignal: "go", Timeout: 200 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if got, _ := taskStates(t, client, flow.ID); got["gated"] != StatePending {
+		t.Fatalf("waiting task is %s before its signal", got["gated"])
+	}
+	if err := client.Signal(ctx, flow.ID, "go", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		got, open := taskStates(t, client, flow.ID)
+		return got["gated"] == StateDiscarded && !open
+	})
+}

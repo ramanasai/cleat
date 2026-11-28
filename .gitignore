@@ -3,3 +3,4 @@ research/
 
 # macOS
 .DS_Store
+*.log

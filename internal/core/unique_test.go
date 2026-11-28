@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -210,4 +211,47 @@ func TestRetryDiscardedWhenUniqueKeyHeld(t *testing.T) {
 
 func containsText(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && (s == sub || len(s) > len(sub) && (s[:len(sub)] == sub || containsText(s[1:], sub))))
+}
+
+// Many clients racing to insert the same unique job get one row, and every
+// loser is told the winner's id.
+func TestUniqueInsertRace(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	cfg := Config{InsertOnly: true, UniquenessKey: []byte("race-uniqueness-key")}
+	clients := []*Client{newDev(t, cfg), newDev(t, cfg), newDev(t, cfg)}
+	const racers = 30
+	results := make(chan *InsertResult, racers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range racers {
+		wg.Add(1)
+		go func(c *Client) {
+			defer wg.Done()
+			<-start
+			res, err := c.Insert(ctx, "once", []byte(`{"order":42}`), &InsertOpts{Unique: &UniqueOpts{ByArgs: true}})
+			if err != nil {
+				t.Errorf("insert: %v", err)
+				return
+			}
+			results <- res
+		}(clients[i%len(clients)])
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	ids := map[int64]int{}
+	fresh := 0
+	for res := range results {
+		ids[res.ID]++
+		if !res.Duplicate {
+			fresh++
+		}
+	}
+	if len(ids) != 1 || fresh != 1 {
+		t.Fatalf("got ids %v with %d fresh inserts, want one id and one fresh insert", ids, fresh)
+	}
+	if n := countJobs(t); n != 1 {
+		t.Fatalf("%d rows", n)
+	}
 }

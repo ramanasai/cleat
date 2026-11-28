@@ -12,10 +12,9 @@ func TestLeaderLeaseRescueAndRetention(t *testing.T) {
 	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	t1 := base
 	t2 := base
-	one := newDev(t, Config{LeaseFor: 10 * time.Second, RescueAfter: time.Second, CompletedRetention: time.Millisecond, CancelledRetention: 1000 * time.Hour, DiscardedRetention: time.Millisecond})
-	two := newDev(t, Config{LeaseFor: 10 * time.Second, RescueAfter: time.Second})
-	one.cfg.Now = func() time.Time { return t1 }
-	two.cfg.Now = func() time.Time { return t2 }
+	one := newDev(t, Config{LeaseFor: 10 * time.Second, RescueAfter: time.Second, CompletedRetention: time.Millisecond, CancelledRetention: 1000 * time.Hour, DiscardedRetention: time.Millisecond,
+		Now: func() time.Time { return t1 }})
+	two := newDev(t, Config{LeaseFor: 10 * time.Second, RescueAfter: time.Second, Now: func() time.Time { return t2 }})
 
 	ok, err := one.elect(ctx)
 	if err != nil || !ok {
@@ -129,8 +128,7 @@ func TestPeriodicSchedules(t *testing.T) {
 		{Kind: "interval", Args: []byte(`{}`), Every: time.Minute},
 		{Kind: "hourly", Args: []byte(`{}`), Cron: "0 * * * *"},
 		{Kind: "boot", Args: []byte(`{}`), Every: time.Hour, RunOnStart: true},
-	}})
-	leader.cfg.Now = func() time.Time { return clock }
+	}, Now: func() time.Time { return clock }})
 	ok, err := leader.elect(ctx)
 	if err != nil || !ok {
 		t.Fatal(err)
@@ -189,4 +187,37 @@ func countKind(t *testing.T, kind string) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// A client whose clock runs an hour ahead must not take a lease that the
+// database clock says is still live.
+func TestLeaseIgnoresSkewedClientClock(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	holder := newDev(t, Config{LeaseFor: 10 * time.Second})
+	if ok, err := holder.elect(ctx); err != nil || !ok {
+		t.Fatalf("holder elect %v %v", ok, err)
+	}
+	skewed := newDev(t, Config{LeaseFor: 10 * time.Second})
+	skewed.cfg.Now = func() time.Time { return time.Now().Add(time.Hour) }
+	if ok, err := skewed.elect(ctx); err != nil || ok {
+		t.Fatalf("skewed client took a live lease: ok=%v err=%v", ok, err)
+	}
+}
+
+// A leader that has not renewed within LeaseFor stops acting as leader.
+func TestLeaderStepsDownWhenLeaseLapses(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	leader := newDev(t, Config{LeaseFor: 300 * time.Millisecond})
+	if ok, err := leader.elect(ctx); err != nil || !ok {
+		t.Fatalf("elect %v %v", ok, err)
+	}
+	if !leader.isLeader() {
+		t.Fatal("not leader right after election")
+	}
+	time.Sleep(400 * time.Millisecond)
+	if leader.isLeader() {
+		t.Fatal("still acting as leader after the lease lapsed")
+	}
 }

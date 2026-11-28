@@ -11,13 +11,13 @@ err := workers.Add("resize", func(ctx context.Context, job *cleat.Job) error {
 })
 ```
 
-`kind` is 1 to 127 bytes and unique in the registry. A client fetches only kinds it has registered. `Job` exposes `ID`, `Kind`, `Args`, `Queue`, `Priority`, `Attempt`, `MaxAttempts`, `ScheduledAt`, `Tags`, `Output`, `Inputs`, `Checkpoint`, `WorkflowID`, and `TaskName`. `Args` is JSON. `Output`, `Inputs`, and `Checkpoint` are empty on a job that is not using them.
+`kind` is 1 to 127 bytes with no control characters, and unique in the registry. A queue name follows the same rule. A client fetches only kinds it has registered. `Job` exposes `ID`, `Kind`, `Args`, `Queue`, `Priority`, `Attempt`, `MaxAttempts`, `ScheduledAt`, `Tags`, `Output`, `Inputs`, `Checkpoint`, `WorkflowID`, and `TaskName`. `Args` is JSON. `Output`, `Inputs`, and `Checkpoint` are empty on a job that is not using them.
 
 `AddComplete` registers the same handler plus a callback that runs in the transaction that marks the job completed. Import `github.com/jackc/pgx/v5` for the transaction argument. If the callback returns an error, that transaction rolls back and the job is failed instead of completed.
 
 ## Insert
 
-`Insert` commits its own transaction. `InsertTx` writes on the transaction you pass and leaves commit and rollback to you. Workers cannot see a job until that transaction commits. A rollback removes the job with the rest of the transaction.
+`Insert` commits its own transaction. `InsertTx` writes on the transaction you pass and leaves commit and rollback to you. Arguments must be valid JSON in UTF-8. Empty arguments are stored as `{}`. An object may not repeat a key, even spelled differently (`"a"` and `"\u0061"`), and only the four JSON whitespace characters may surround the value. Those rules keep one canonical form per argument set, which uniqueness and sealing depend on. Workers cannot see a job until that transaction commits. A rollback removes the job with the rest of the transaction.
 
 ```go
 tx, err := pool.Begin(ctx)
@@ -57,7 +57,9 @@ Priority is 1 through 4. Fetch order is priority ascending (1 first), then `sche
 
 ## Running and stopping
 
-`Start` launches one producer per configured queue, a listener, and a maintenance loop. The default poll is 100ms. Cancelling the context passed to `Start` stops fetching. `Stop` waits for producers, deletes this client's leader lease, then waits up to `SoftStopTimeout` (default 10s) for handlers. When that timer fires, handler contexts are cancelled. A process that exits without `Stop` leaves the lease until it expires.
+`Start` launches one producer per configured queue, a listener, and a maintenance loop. The default poll is 100ms. Cancelling the context passed to `Start` stops fetching. A later `Start` first finishes stopping that run, waiting for its handlers as `Stop` does, and then starts again. `Stop` waits for producers, deletes this client's leader lease (a claim already under way finishes first, up to 10 seconds, so the jobs it took are run rather than left running with no worker), then waits up to `SoftStopTimeout` (default 10s) for handlers. When that timer fires, handler contexts are cancelled. A process that exits without `Stop` leaves the lease until it expires.
+
+A job runs at least once, not exactly once, so a handler must be safe to run again. A worker's result is saved only while it still owns the job: the row is still `running` under the attempt number it claimed. A handler that outlives `RescueAfter`, or a job cancelled while it runs, has its result dropped, and its complete callback does not run. [How a worker claims a job](flows.md#how-a-worker-claims-a-job) walks through each step.
 
 A handler that returns `context.Canceled` because cleat cancelled its context is requeued as `available`. That run does not count as a failure: the attempt counter is decremented. Any other error, including a handler that returns a different error during shutdown, consumes an attempt.
 
@@ -69,7 +71,7 @@ The listener holds one pool connection for the life of `Start`. Size the pool wi
 
 `Start` while the client is already running does nothing. After `Stop` returns, `Start` launches producers again. `Start` returns an error if `Stop` is still waiting.
 
-While a queue is at its `MaxWorkers` cap, that client does not fetch another job for it. The cap is per client. Two processes configured with 10 workers can run 20 jobs.
+While a queue is at its `MaxWorkers` cap, that client does not fetch another job for it. When a fetch fills every free worker, each worker that finishes triggers the next fetch at once, so a backlog drains at the speed of the handlers rather than one batch per poll. The cap is per client. Two processes configured with 10 workers can run 20 jobs.
 
 ## Success, retry, snooze, cancel
 
@@ -85,7 +87,7 @@ if notReady {
 }
 ```
 
-`Cancel` moves a job that is not `completed`, `discarded`, or already `cancelled` to `cancelled` and clears its active uniqueness key. Cancelling a terminal job returns an error.
+`Cancel` moves a job that is not `completed`, `discarded`, or already `cancelled` to `cancelled` and clears its active uniqueness key. Cancelling a terminal job returns an error. Cancelling a `running` job does not interrupt its handler. The handler finishes and its result is dropped.
 
 ## Queues
 
@@ -195,7 +197,7 @@ Set `Durable` and a `Name` of 1 to 127 characters to store the next run in `clea
 
 ## Sequences
 
-`InsertOpts.Sequence` admits one running job per key. Later jobs with the same key stay stored until every earlier job in that key is `completed`, `cancelled`, or `discarded`. Order inside a key is insertion order (`id`). `ByKind` includes the kind. `ByArgs` includes the named JSON paths. A missing path is an empty value. The key is an HMAC-SHA256 of those fields, keyed by `UniquenessKey`, which must be at least 16 bytes. A sequence without that key is rejected. Rows stored by an older build used an unkeyed SHA-256 and do not line up with new keys. A workflow task does not take a sequence.
+`InsertOpts.Sequence` admits one running job per key. Later jobs with the same key stay stored until every earlier job in that key is `completed`, `cancelled`, or `discarded`. A job inserted while an earlier job in its key is still open is stored as `pending`, and the transaction that finishes the job ahead of it makes it due. So a long backlog in one key costs the other queues nothing. The leader also checks every second for a waiting job whose predecessor finished before the waiting insert committed. `Counts` and `List` show waiting sequence jobs as `pending`. `Retry` on a discarded sequence job puts it back even if a later job in the key has since run. Order inside a key is insertion order (`id`), and priority does not reorder it: a priority-4 job at the head of a key holds back the priority-1 jobs inserted after it in that key until it runs. `ByKind` includes the kind. `ByArgs` includes the named JSON paths. Each path contributes its exact JSON value: `"1"` and `1` are different keys, a missing path is different from `null`, large integers are compared exactly, and nested objects are compared with their keys sorted. Keys computed before this rule are different, so a job inserted after an upgrade does not wait for an open job with the same values that was inserted before it. The key is an HMAC-SHA256 of those fields, keyed by `UniquenessKey`, which must be at least 16 bytes. A sequence without that key is rejected. Rows stored by an older build used an unkeyed SHA-256 and do not line up with new keys. A workflow task does not take a sequence.
 
 ## Reading a job
 
@@ -226,9 +228,9 @@ if err != nil {
 _ = one.State
 ```
 
-`Retry` puts a discarded job back to `available`, clears its attempt count, and keeps the error history. It restores a uniqueness key when the available state still holds one. A job that is not discarded returns an error. A uniqueness conflict on that restore returns an error and leaves the job discarded.
+`Retry` puts a discarded job back to `available`, clears its attempt count, and keeps the error history. It restores a uniqueness key when the available state still holds one. A job that is not discarded returns an error. A workflow task returns an error too: its dependents were already cancelled or released and its workflow may be finalized, so running the task again would not restore the workflow. Insert a new workflow instead. A uniqueness conflict on that restore returns an error and leaves the job discarded.
 
-`Wait` polls until the job is `completed`, `cancelled`, or `discarded`, then returns that state. Cancel the context to stop waiting. A missing id returns an error.
+`Wait` polls until the job is `completed`, `cancelled`, or `discarded`, then returns that state. Cancel the context to stop waiting. A missing id returns an error. An ephemeral job outside a workflow is deleted when it completes, so once `Wait` has seen it, its disappearance returns `completed`.
 
 ```go
 if err := client.Retry(ctx, one.ID); err != nil {
@@ -249,19 +251,19 @@ err := cleat.HandleJSON(workers, "send-email", func(ctx context.Context, job *cl
 
 ## Concurrency
 
-`MaxWorkers` is how many jobs this process will fetch for a queue. `QueueConfig.Concurrency` adds a second cap. `Local` counts jobs this process is running. `Global` counts `running` rows in the database, so it is shared by every client. A zero limit leaves that dimension unlimited. `ByKind` and `ByArgs` count each partition separately. Argument paths are read from the plaintext JSON at insert and stored on the row. A later `SetConcurrency` does not rewrite partitions already stored.
+`MaxWorkers` is how many jobs this process will fetch for a queue. `QueueConfig.Concurrency` adds a second cap. `Local` counts jobs this process is running. `Global` counts `running` rows in the database, so it is shared by every client. A zero limit leaves that dimension unlimited. `ByKind` and `ByArgs` count each partition separately. Argument paths are read from the plaintext JSON at insert and stored on the row. A later `SetConcurrency` does not rewrite partitions already stored. A full partition does not block the others: when the first rows a claim looks at all belong to full partitions, it looks further down the queue, up to 8 times per claim, skipping those partitions.
 
-`SetConcurrency` writes the rule onto `cleat_queue`. Once `concurrency_set` is true for that queue, every client uses the stored rule on the next fetch. A claim that applies a global limit locks that queue row, counts `running` jobs, and holds the lock until the claim commits. The next claim sees those running jobs, so two clients cannot both pass the same limit.
+`SetConcurrency` writes the rule onto `cleat_queue`. A `QueueConfig.Concurrency` rule is written there too, when the client starts or first inserts, so a client built without the rule, including an insert-only client, still follows it and captures the right partition fields. A rule set with `SetConcurrency` is never replaced by config. A rule that came from config is replaced by the config of whichever client publishes next, so during a rolling deploy with two different configs, the last client to start wins. Once `concurrency_set` is true for that queue, every client uses the stored rule on the next fetch. Inserts read it at most once a second. A claim that applies a global limit locks that queue row, counts `running` jobs, and holds the lock until the claim commits. The next claim sees those running jobs, so two clients cannot both pass the same limit.
 
 ## Batches
 
-`InsertMany` and `InsertManyTx` store every item in one transaction. `InsertOpts.Hold` leaves the job `pending`. `ReleaseBatch` moves due held jobs to `available` and future jobs to `scheduled`. A batch is not fetched while any job in it is still `pending`.
+`InsertMany` and `InsertManyTx` store every item in one transaction: if any item is invalid, none is stored. A duplicate within the same call returns the first item's id with `Duplicate` set. An empty list is an error. `InsertOpts.Hold` leaves the job `pending` and requires a `BatchID`, because only `ReleaseBatch` can release it. `ReleaseBatch` moves due held jobs to `available` and future jobs to `scheduled`. A batch is not fetched while any job in it is still `pending`.
 
 ## Workflows
 
 `InsertWorkflow` stores every task as `pending` and returns the workflow id. Task names are 1 to 127 characters and unique inside the workflow. A dependency must name another task in the same call. A cycle is rejected. The insert path does not apply uniqueness or a sequence.
 
-A task becomes eligible when every name in `DependsOn` has a `completed` sibling, every name in `AfterFailed` is `cancelled` or `discarded`, its `ScheduledAt` has passed, and `WaitSignal` is empty or `Signal` has recorded that name. A name cannot be in both lists. A `cancelled` or `discarded` success dependency cancels the tasks that were waiting for it to complete, which lets an `AfterFailed` task run instead. `Signal` takes a workflow id, a name, and optional JSON. The same signal name on a workflow is stored once.
+A task becomes eligible when every name in `DependsOn` has a `completed` sibling, every name in `AfterFailed` is `cancelled` or `discarded`, its `ScheduledAt` has passed, and `WaitSignal` is empty or `Signal` has recorded that name. A name cannot be in both lists. A `cancelled` or `discarded` success dependency cancels the tasks that were waiting for it to complete, which lets an `AfterFailed` task run instead. When an `AfterFailed` dependency completes, the fallback can no longer run, so it is cancelled with the error `failure dependency completed`, and so are the tasks that need it to succeed. Cancellation reaches every level of a chain. Tasks that finish at the same moment are resolved one after the other, so a task with two parents is released once both have committed. `Signal` takes a workflow id, a name, and optional JSON. The same signal name on a workflow is stored once. A workflow id that does not exist returns an error. A signal to a finalized workflow is stored and has no effect. A finalized workflow and its signals are deleted by retention once all its task rows are gone and it finalized longer ago than `CompletedRetention`.
 
 `WorkflowTask.Timeout` starts when the task becomes eligible. The leader discards the task after that duration if it is still not terminal, and the error text is `deadline exceeded`. `WorkflowTask.MaxAttempts` overrides the default attempt limit for that task.
 

@@ -26,11 +26,19 @@ The system SHALL fetch only due jobs in `available`, `scheduled`, or `retryable`
 - **THEN** that client fetches tagged and untagged jobs on that queue
 
 ### Requirement: Successful completion
-The system SHALL mark a job completed only after the worker reports success, and SHALL record when it reached that terminal state.
+The system SHALL mark a job completed only after the worker reports success, and SHALL record when it reached that terminal state. A worker's completion, failure, snooze, requeue, and checkpoint writes SHALL apply only while the job is still `running` under the attempt that worker claimed. A worker that no longer holds the job MUST NOT change it and MUST NOT run its complete callback. When the complete callback fails, the system SHALL record one failed attempt and MUST NOT commit the completion.
 
 #### Scenario: Worker succeeds
 - **WHEN** a worker finishes a job without error
 - **THEN** the job is completed and is not fetched again
+
+#### Scenario: Rescued worker finishes late
+- **WHEN** a job was rescued and claimed again, and the earlier worker then reports success or failure
+- **THEN** the job keeps the newer attempt's state and the earlier worker's complete callback does not run
+
+#### Scenario: Complete callback fails
+- **WHEN** a worker succeeds and its complete callback returns an error
+- **THEN** the job records one failed attempt, is not completed, and the callback is not run again for that attempt
 
 ### Requirement: Retry then discard
 The system SHALL retry a failed job until its attempt limit. The default wait is attempts-to-the-fourth seconds plus or minus ten percent. A configured retry delay replaces that wait. The default limit MUST be 25 attempts including the first run. The system SHALL discard the job when the limit is exhausted and SHALL keep each error.
@@ -69,18 +77,30 @@ On shutdown the system SHALL stop fetching, wait the configured grace period, th
 - **THEN** the job is eligible to run again
 
 ### Requirement: Wake on commit
-A transaction that stores a due job as `available` SHALL notify listening workers on commit. A worker that is already listening MUST be able to fetch that job without waiting for the poll interval. A job scheduled in the future MUST still wait for the poll. A working client SHALL hold the listen connection until it stops.
+A transaction that stores a due job as `available` SHALL notify listening workers on commit. A worker that is already listening MUST be able to fetch that job without waiting for the poll interval. A job scheduled in the future MUST still wait for the poll. A working client SHALL hold the listen connection until it stops, and SHALL reconnect when that connection fails. A connection returned to the pool MUST NOT still be subscribed.
 
 #### Scenario: Listening worker fetches before the poll
 - **WHEN** a job is committed as available and another client is already listening
 - **THEN** that client can fetch the job before its poll interval elapses
 
+#### Scenario: Listener connection drops
+- **WHEN** the server ends the listen connection while the client is running
+- **THEN** the client listens again on a new connection and still wakes on the next commit
+
 ### Requirement: Read and retry
-The system SHALL load one job by id and list jobs filtered by queue, state, kind, and tags. Retry SHALL move a discarded job to `available`, clear its attempt count, and keep its error history. Wait SHALL block until the job is completed, cancelled, or discarded.
+The system SHALL load one job by id and list jobs filtered by queue, state, kind, and tags. Retry SHALL move a discarded job to `available`, clear its attempt count, and keep its error history. Retry MUST reject a workflow task. Wait SHALL block until the job is completed, cancelled, or discarded. When Wait has seen an ephemeral job outside a workflow and that row is then deleted, Wait SHALL report it completed.
 
 #### Scenario: Discarded job runs again
 - **WHEN** a caller retries a discarded job
 - **THEN** the job is available with an attempt count of zero
+
+#### Scenario: Workflow task is not retried
+- **WHEN** a caller retries a discarded workflow task
+- **THEN** the call fails and the task stays discarded
+
+#### Scenario: Waiting on an ephemeral job
+- **WHEN** a caller waits on an ephemeral job and the job completes and is deleted
+- **THEN** Wait returns completed
 
 ### Requirement: Queue counts
 The system SHALL count jobs by queue and state. A queue named only on `cleat_queue` SHALL appear with zero jobs. A queue that has jobs and no queue row SHALL appear. An empty filter SHALL return every such queue, ordered by name. A queue filter SHALL return that queue only.
@@ -99,3 +119,14 @@ The system SHALL invoke a configured insert hook after a job row is written, an 
 #### Scenario: Completion hook panics
 - **WHEN** a job succeeds and the completion hook panics
 - **THEN** the job stays completed
+
+### Requirement: Restart after a cancelled start
+When the context given to Start is cancelled, the client SHALL stop fetching. A later Start SHALL finish stopping that run and then fetch again.
+
+#### Scenario: Stop during a claim
+- **WHEN** a client is stopped while a claim is in progress
+- **THEN** every job that claim took is run or returned, and none is left running without a worker
+
+#### Scenario: Start again after the context ends
+- **WHEN** the context given to Start was cancelled and the caller calls Start again
+- **THEN** the client runs newly inserted jobs

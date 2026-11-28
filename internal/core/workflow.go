@@ -97,6 +97,13 @@ func (c *Client) Signal(ctx context.Context, workflowID int64, name string, payl
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var known bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM cleat_workflow WHERE id = $1)`, workflowID).Scan(&known); err != nil {
+		return err
+	}
+	if !known {
+		return fmt.Errorf("cleat: workflow %d not found", workflowID)
+	}
 	if raw == nil {
 		_, err = tx.Exec(ctx, `
 			INSERT INTO cleat_signal (workflow_id, name) VALUES ($1, $2)

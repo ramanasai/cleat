@@ -16,6 +16,11 @@ func TestMain(m *testing.M) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
+	// Fuzz targets on pure functions set CLEAT_NO_DB=1, so each fuzz worker
+	// process does not start its own database.
+	if os.Getenv("CLEAT_NO_DB") == "1" {
+		os.Exit(m.Run())
+	}
 	dsn := os.Getenv("CLEAT_TEST_DATABASE_URL")
 	var terminate func(context.Context) error
 	if dsn == "" {

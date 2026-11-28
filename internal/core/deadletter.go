@@ -6,21 +6,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func (c *Client) ensureDeadLetter(ctx context.Context, id int64) error {
-	if c.cfg.DeadLetterQueue == "" {
-		return nil
-	}
-	tx, err := c.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	if err := c.deadLetterTx(ctx, tx, id); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
-
 func (c *Client) deadLetterTx(ctx context.Context, tx pgx.Tx, id int64) error {
 	dlq := c.cfg.DeadLetterQueue
 	if dlq == "" {
@@ -60,7 +45,10 @@ func (c *Client) deadLetterTx(ctx context.Context, tx pgx.Tx, id int64) error {
 			INSERT INTO cleat_job (state, max_attempts, scheduled_at, priority, args, kind, queue, dead_letter_of, tags)
 			VALUES ('available', 1, $1, $2, $3::jsonb, $4, $5, $6, $7)`,
 			now, priority, string(args), kind, dlq, id, tags)
-		return err
+		if err != nil {
+			return err
+		}
+		return c.notifyWake(ctx, tx)
 	}
 	var newID int64
 	if err := tx.QueryRow(ctx, `
@@ -81,5 +69,8 @@ func (c *Client) deadLetterTx(ctx context.Context, tx pgx.Tx, id int64) error {
 	spec := insertSpec{
 		kind: kind, queue: dlq, priority: priority, maxAttempts: 1, scheduled: now, digest: digest,
 	}
-	return c.signRow(ctx, tx, newID, spec, ciphertext)
+	if err := c.signRow(ctx, tx, newID, spec, ciphertext); err != nil {
+		return err
+	}
+	return c.notifyWake(ctx, tx)
 }

@@ -26,9 +26,14 @@ var migrations = []migration{
 	{version: 4, file: "004_workflow.sql"},
 	{version: 5, file: "005_task_index.sql"},
 	{version: 6, file: "006_tags.sql"},
+	{version: 7, file: "007_hot_path_indexes.sql"},
+	{version: 8, file: "008_rule_source.sql"},
+	{version: 9, file: "009_open_gate_indexes.sql"},
 }
 
 // Migrate applies each version in its own transaction. A second call is a no-op.
+// Tables are created in the first schema on the connection's search_path, and
+// concurrent calls from several processes wait on an advisory lock.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, m := range migrations {
 		if err := apply(ctx, pool, m); err != nil {
@@ -45,6 +50,11 @@ func apply(ctx context.Context, pool *pgxpool.Pool, m migration) error {
 	}
 	defer tx.Rollback(ctx)
 
+	// Serialize migrations across processes. The lock is released when this
+	// transaction ends, so a second process waits and then sees the version applied.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('cleat_migrate'))`); err != nil {
+		return fmt.Errorf("cleat: lock migrations: %w", err)
+	}
 	done, err := applied(ctx, tx, m.version)
 	if err != nil {
 		return err
@@ -69,7 +79,8 @@ func apply(ctx context.Context, pool *pgxpool.Pool, m migration) error {
 
 func applied(ctx context.Context, tx pgx.Tx, version int) (bool, error) {
 	var reg *string
-	if err := tx.QueryRow(ctx, `SELECT to_regclass('public.cleat_migration')`).Scan(&reg); err != nil {
+	// Resolve through search_path, the same way the migration scripts create their tables.
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('cleat_migration')`).Scan(&reg); err != nil {
 		return false, err
 	}
 	if reg == nil {

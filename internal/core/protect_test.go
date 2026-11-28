@@ -3,7 +3,11 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -364,5 +368,239 @@ func TestEncryptedUniqueDigest(t *testing.T) {
 	}
 	if !argsNull || len(digest) != 32 || bytes.Contains(digest, []byte(secret)) {
 		t.Fatalf("args null=%v digest len=%d", argsNull, len(digest))
+	}
+}
+
+// Two production clients share keys and rotate the KEM key and the signer
+// halfway through. Every job opens with exactly its own arguments, once.
+func TestProductionRotationUnderLoad(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	oldKey, err := NewKEMKey768("kem-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, err := NewKEMKey1024("kem-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSigner, err := NewSigner("sig-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newSigner, err := NewSigner("sig-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	seen := map[int64]string{}
+	var bad atomic.Int32
+	workers := NewWorkers()
+	if err := workers.Add("sealed", func(_ context.Context, job *Job) error {
+		var args struct{ N int64 }
+		if err := json.Unmarshal(job.Args, &args); err != nil {
+			bad.Add(1)
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if _, dup := seen[args.N]; dup {
+			bad.Add(1)
+		}
+		seen[args.N] = string(job.Args)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	build := func() *Client {
+		client, err := New(testPool, Config{
+			Profile: ProfileProduction, KEMKeys: []*KEMKey{oldKey, newKey}, CurrentKEM: oldKey.ID,
+			Signers: []*Signer{oldSigner, newSigner}, CurrentSigner: oldSigner.ID,
+			Workers: workers, PollInterval: 15 * time.Millisecond,
+			Queues: map[string]QueueConfig{DefaultQueue: {MaxWorkers: 6}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = client.Stop(c)
+		})
+		return client
+	}
+	a, b := build(), build()
+	for _, c := range []*Client{a, b} {
+		if err := c.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const total = 400
+	var wg sync.WaitGroup
+	for i := range int64(total) {
+		if i == total/2 {
+			// Finish the first half on the old keys before rotating.
+			wg.Wait()
+			for _, c := range []*Client{a, b} {
+				if err := c.SetCurrentKEM(newKey.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.SetCurrentSigner(newSigner.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		wg.Add(1)
+		go func(c *Client) {
+			defer wg.Done()
+			if _, err := c.Insert(ctx, "sealed", fmt.Appendf(nil, `{"n":%d,"pad":"%s"}`, i, strings.Repeat("x", int(i%64))), nil); err != nil {
+				t.Errorf("insert %d: %v", i, err)
+			}
+		}([]*Client{a, b}[i%2])
+	}
+	wg.Wait()
+	waitFor(t, 30*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen) == total
+	})
+	if bad.Load() != 0 {
+		t.Fatalf("%d jobs opened with wrong or repeated arguments", bad.Load())
+	}
+	var plain, keys int
+	if err := testPool.QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE args IS NOT NULL), count(DISTINCT kem_key_id) FROM cleat_job WHERE kind = 'sealed'`).Scan(&plain, &keys); err != nil {
+		t.Fatal(err)
+	}
+	if plain != 0 || keys != 2 {
+		t.Fatalf("plaintext rows %d, KEM keys used %d", plain, keys)
+	}
+}
+
+// In production a discarded job's dead-letter copy is signed again under its own
+// id. A worker on the dead-letter queue must verify it and see the original
+// arguments.
+func TestProductionDeadLetterCopyOpens(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	key, err := NewKEMKey768("k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewSigner("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan string, 2)
+	workers := NewWorkers()
+	if err := workers.Add("charge", func(_ context.Context, job *Job) error {
+		if job.Queue == "dead" {
+			got <- string(job.Args)
+			return nil
+		}
+		return errors.New("card declined")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(testPool, Config{
+		Profile: ProfileProduction, KEMKeys: []*KEMKey{key}, CurrentKEM: key.ID, Signer: signer,
+		Workers: workers, PollInterval: 15 * time.Millisecond, DeadLetterQueue: "dead",
+		Queues: map[string]QueueConfig{DefaultQueue: {MaxWorkers: 2}, "dead": {MaxWorkers: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = client.Stop(c)
+	})
+	original, err := client.Insert(ctx, "charge", []byte(`{"invoice":"inv_7","cents":1299}`), &InsertOpts{MaxAttempts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case args := <-got:
+		if args != `{"cents":1299,"invoice":"inv_7"}` {
+			t.Fatalf("copy opened with %s", args)
+		}
+	case <-time.After(5 * time.Second):
+		var errs string
+		_ = testPool.QueryRow(ctx, `SELECT coalesce(string_agg(errors::text, ' | '), '') FROM cleat_job WHERE dead_letter_of = $1`, original.ID).Scan(&errs)
+		t.Fatalf("the dead-letter copy did not run; its errors: %s", errs)
+	}
+	var copies int
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM cleat_job WHERE dead_letter_of = $1 AND args IS NULL AND signature <> '\x00'`, original.ID).Scan(&copies); err != nil {
+		t.Fatal(err)
+	}
+	if copies != 1 {
+		t.Fatalf("%d sealed, signed copies", copies)
+	}
+}
+
+// Workflow tasks are sealed in production. A child sees its own decrypted
+// arguments and its parent's readable output.
+func TestProductionWorkflowPassesOutput(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	key, err := NewKEMKey768("k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewSigner("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(chan [2]string, 1)
+	workers := NewWorkers()
+	if err := workers.Add("step", func(_ context.Context, job *Job) error {
+		if job.TaskName == "parent" {
+			job.Output = []byte(`{"total":42}`)
+			return nil
+		}
+		seen <- [2]string{string(job.Args), string(job.Inputs["parent"])}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(testPool, Config{
+		Profile: ProfileProduction, KEMKeys: []*KEMKey{key}, CurrentKEM: key.ID, Signer: signer,
+		Workers: workers, PollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = client.Stop(c)
+	})
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.InsertWorkflow(ctx, []WorkflowTask{
+		{Name: "parent", Kind: "step", Args: []byte(`{"secret":"p"}`)},
+		{Name: "child", Kind: "step", Args: []byte(`{"secret":"c"}`), DependsOn: []string{"parent"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-seen:
+		var output map[string]int
+		if got[0] != `{"secret":"c"}` || json.Unmarshal([]byte(got[1]), &output) != nil || output["total"] != 42 {
+			t.Fatalf("child args %s, parent input %s", got[0], got[1])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("child did not run")
+	}
+	var plain int
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM cleat_job WHERE args IS NOT NULL`).Scan(&plain); err != nil {
+		t.Fatal(err)
+	}
+	if plain != 0 {
+		t.Fatalf("%d workflow rows stored plaintext arguments", plain)
 	}
 }

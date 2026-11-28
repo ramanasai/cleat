@@ -49,7 +49,7 @@ if err := cleat.Migrate(ctx, pool); err != nil {
 }
 ```
 
-`Migrate` is idempotent. Versions 1 through 5 each commit in their own transaction. Version 1 is the queue, version 2 is the production envelope, version 3 is orchestration, version 4 is workflow failure paths and deadlines, and version 5 indexes workflow task names.
+`Migrate` is idempotent and safe to run from several processes at once. Versions 1 through 9 each commit in their own transaction. Version 1 is the queue, version 2 is the production envelope, version 3 is orchestration, version 4 is workflow failure paths and deadlines, version 5 indexes workflow task names, version 6 adds tags, version 7 adds indexes for claiming and retention, version 8 records where a stored concurrency rule came from, and version 9 adds indexes on open sequence and batch rows. See [Operations](docs/operations.md#schema) for the full list.
 
 ## Dev client
 
@@ -135,7 +135,9 @@ loaded, err := cleat.LoadKEMKey(kem.ID, kem.Param, seed)
 
 `Start` while the client is already running does nothing. After `Stop` returns, `Start` launches producers again. `Start` returns an error while `Stop` is still waiting. An `InsertOnly` client enqueues and does not fetch, listen, elect, or insert periodic jobs.
 
-Fetch order is priority 1 through 4, then `scheduled_at`, then `id`. Due `available`, `scheduled`, and `retryable` jobs are claimed. `pending` is not fetched and is not deleted by retention. A handler error retries with a delay of `attempt^4` seconds, plus or minus 10 percent, until the attempt limit, then the job is `discarded`. Shutdown cancellation requeues the job and gives the attempt back.
+A worker *claims* a job by marking it `running` under a new attempt number, so no other worker takes it. Workers pick due `available`, `scheduled`, and `retryable` jobs in priority order (1 first, 4 last), then by `scheduled_at`, then by `id`. Rows another worker is claiming at that moment are skipped instead of waited on. `pending` is not fetched and is not deleted by retention. A handler error retries with a delay of `attempt^4` seconds, plus or minus 10 percent, until the attempt limit, then the job is `discarded`. Shutdown cancellation requeues the job and gives the attempt back.
+
+A job runs at least once, not exactly once. If a handler runs past `RescueAfter` (5 minutes by default) or its process dies, the leader makes the job runnable again, and the late result from the first worker is dropped. Write handlers that are safe to repeat. The steps are in [How a worker claims a job](docs/flows.md#how-a-worker-claims-a-job).
 
 ```mermaid
 stateDiagram-v2
@@ -163,11 +165,11 @@ stateDiagram-v2
 
 `InsertOpts.Sequence` runs one job at a time for a key, in insertion order. The key can include the kind and named JSON paths. A workflow task does not take a sequence.
 
-`QueueConfig.Concurrency` adds a global cap, counted from `running` rows, and a local cap, counted in this process. Zero leaves that dimension unlimited. `ByKind` and `ByArgs` count each partition separately. `SetConcurrency` writes the rule onto `cleat_queue`, and that stored rule replaces the in-memory one. A global claim locks that queue row until it commits, so two clients cannot both pass the limit.
+`QueueConfig.Concurrency` adds a global cap, counted from `running` rows, and a local cap, counted in this process. Zero leaves that dimension unlimited. `ByKind` and `ByArgs` count each partition separately. `SetConcurrency` writes the rule onto `cleat_queue`, and that stored rule replaces the in-memory one. A `QueueConfig` rule is stored there too, so every client follows it. A global claim locks that queue row until it commits, so two clients cannot both pass the limit.
 
 `InsertOpts.Hold` leaves a job `pending`. `ReleaseBatch` moves due jobs to `available` and future jobs to `scheduled`. A batch is not fetched while any member is still `pending`.
 
-`InsertWorkflow` stores every task as `pending`. A task becomes eligible when every success dependency is `completed`, every `AfterFailed` dependency is `cancelled` or `discarded`, its schedule has passed, and any named signal has been recorded. A failed success dependency cancels the tasks waiting on it. `WorkflowStatus` reports the tasks. `CancelWorkflow` stops the ones that are still open. `Timeout` discards a task that stays eligible too long. Set `Job.Output` to valid JSON before returning nil. Dependents read it from `Job.Inputs`, keyed by task name.
+`InsertWorkflow` stores every task as `pending`. A task becomes eligible when every success dependency is `completed`, every `AfterFailed` dependency is `cancelled` or `discarded`, its schedule has passed, and any named signal has been recorded. A failed success dependency cancels the tasks waiting on it, and a completed `AfterFailed` dependency cancels the fallback that named it. `WorkflowStatus` reports the tasks. `CancelWorkflow` stops the ones that are still open. `Timeout` discards a task that stays eligible too long. Set `Job.Output` to valid JSON before returning nil. Dependents read it from `Job.Inputs`, keyed by task name.
 
 ```mermaid
 flowchart LR

@@ -43,6 +43,42 @@ The handler's return value is the next state. `nil` completes the job. Any other
 
 `Stop` deletes this client's leader lease after producers leave, then waits for handlers. The pool stays open. The caller closes it.
 
+## How a worker claims a job
+
+"Claiming" is how one worker takes a job so that no other worker runs it at the same time. It happens in these steps:
+
+1. **Something wakes the producer.** Each queue has one producer per client. It looks for work when an insert commits (the `cleat_wake` notice), and on every poll tick (100ms by default) in case it missed a notice or a scheduled job just came due.
+2. **The producer counts free workers.** It asks for at most as many jobs as it has free handler slots (`MaxWorkers`). It never takes a job it has no slot to run.
+3. **One query picks the jobs.** It looks at due `available`, `scheduled`, and `retryable` rows on that queue, best first: priority 1 before 4, then the earliest `scheduled_at`, then the oldest `id`. Rows that another worker is claiming at that same moment are skipped, not waited on (`FOR UPDATE SKIP LOCKED`). Two workers polling together get different jobs, and neither one blocks.
+4. **The rules are checked.** A job is left alone if its queue is paused, an earlier job in its sequence is still open (such a job waits as `pending` until the one ahead of it finishes), its batch is still held, its workflow dependencies or signal are not ready, or a concurrency limit is full. When a limit is split by kind or by argument (for example one slot per tenant) and the first jobs found all belong to full groups, the claim keeps looking further down the queue, so one busy tenant does not hold up the rest.
+5. **The job is marked as taken, and that is committed.** The row becomes `running`, its `attempt` number goes up by one, `attempted_at` is set to now, and this client's id is added to `attempted_by`. After this commit every other worker sees the job as taken.
+6. **The handler runs.** It runs outside any database transaction.
+7. **The result is written, if this worker still owns the job.** The result (completed, retry, snooze, or requeue on shutdown) is saved only while the row is still `running` with the same `attempt` number this worker claimed. Otherwise the result is dropped.
+
+### What "owns the job" means
+
+A claimed job belongs to the worker that holds its current `attempt` number. Three things can take it away while the handler is still running:
+
+| What happened | What the original worker's result does |
+| --- | --- |
+| The handler ran longer than `RescueAfter` (5 minutes by default), so the leader rescued the job and another worker may have claimed it again | Dropped. The newer attempt decides the outcome. |
+| `Cancel` was called on the running job | Dropped. The job stays `cancelled`. |
+| The complete callback (from `Workers.AddComplete`) failed | The job records one failed attempt and retries like any other error. The completion is not saved and the callback is not run again for that attempt. |
+
+When a result is dropped, the complete callback does not run and no Error or Complete hook fires for it.
+
+### When a job can run more than once
+
+cleat runs every job **at least once**, not exactly once. A job runs again when:
+
+- its handler returned an error and attempts remain;
+- the process died or lost its connection while the handler was running, so the leader rescued the job after `RescueAfter`;
+- a handler legitimately took longer than `RescueAfter`. There is no heartbeat, so the leader cannot tell a slow handler from a dead one.
+
+So write handlers that are safe to repeat. For example, check whether the email was already sent before you send it, or write with an idempotency key. Set `RescueAfter` comfortably above your slowest handler. To keep a database write in step with completion, do it in the complete callback, which runs in the same transaction that marks the job `completed`.
+
+`Cancel` on a running job does not interrupt its handler. The handler runs to the end, and its result is dropped.
+
 ## Job states
 
 ```mermaid
