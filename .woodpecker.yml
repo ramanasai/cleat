@@ -10,7 +10,7 @@
 # the agent needs no Docker socket.
 
 when:
-  event: [push, tag, pull_request]
+  event: [push, tag, pull_request, manual]
 
 services:
   - name: postgres
