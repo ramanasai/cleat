@@ -1,0 +1,57 @@
+# Woodpecker CI (v3.x workflow schema).
+#
+# This file does nothing until the repository is activated in the Woodpecker
+# UI. Before the first run, add these in the repository settings:
+#
+#   Secret  sonar_token   a SonarQube token with "Execute Analysis" on the
+#                         project named in sonar-project.properties
+#
+# The pipeline runs against a Postgres service instead of testcontainers, so
+# the agent needs no Docker socket.
+
+when:
+  event: [push, tag, pull_request]
+
+services:
+  - name: postgres
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: cleat
+      POSTGRES_PASSWORD: cleat
+      POSTGRES_DB: cleat
+
+steps:
+  - name: vet
+    image: golang:1.27.4
+    commands:
+      - test -z "$(gofmt -l .)"
+      - go vet ./...
+
+  - name: test
+    image: golang:1.27.4
+    environment:
+      CLEAT_TEST_DATABASE_URL: postgres://cleat:cleat@postgres:5432/cleat?sslmode=disable
+    commands:
+      # Wait for the service before handing the DSN to TestMain.
+      - "until bash -c ': > /dev/tcp/postgres/5432' 2>/dev/null; do sleep 1; done"
+      - sleep 2
+      # The suite truncates cleat tables between cases, so it cannot run in
+      # parallel with itself. -count=1 defeats the build cache.
+      - go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+
+  - name: coverage
+    image: golang:1.27.4
+    depends_on: [test]
+    commands:
+      - go tool cover -func=coverage.out | tail -1
+
+  - name: sonar
+    image: sonarsource/sonar-scanner-cli:latest
+    depends_on: [test]
+    environment:
+      SONAR_TOKEN:
+        from_secret: sonar_token
+    commands:
+      # Add -Dsonar.qualitygate.wait=true here to fail the pipeline when the
+      # server-side quality gate fails.
+      - sonar-scanner
