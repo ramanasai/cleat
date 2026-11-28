@@ -51,6 +51,8 @@ steps:
     environment:
       SONAR_TOKEN:
         from_secret: sonar_token
+      SONAR_HOST_URL:
+        from_secret: sonar_host_url
     commands:
       # Add -Dsonar.qualitygate.wait=true here to fail the pipeline when the
       # server-side quality gate fails.
