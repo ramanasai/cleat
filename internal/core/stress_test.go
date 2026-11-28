@@ -42,9 +42,18 @@ func TestStressInvariants(t *testing.T) {
 	t.Cleanup(func() { _, _ = testPool.Exec(context.Background(), `DROP TABLE IF EXISTS cleat_test_effect`) })
 
 	s := newStress()
+	if os.Getenv("CLEAT_STRESS_PROFILE") == "production" {
+		var err error
+		if s.kem, err = NewKEMKey768("stress-kem"); err != nil {
+			t.Fatal(err)
+		}
+		if s.signer, err = NewSigner("stress-signer"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	clients := make([]*Client, 3)
 	for i := range clients {
-		clients[i] = newDev(t, s.config())
+		clients[i] = s.client(t)
 		if err := clients[i].Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -92,6 +101,9 @@ type stressWorkflow struct {
 
 type stress struct {
 	seq atomic.Int64
+	// With CLEAT_STRESS_PROFILE=production every job is sealed and signed.
+	kem    *KEMKey
+	signer *Signer
 
 	mu        sync.Mutex
 	tenantRun map[string]int
@@ -218,6 +230,30 @@ func (s *stress) config() Config {
 			"batch":      {MaxWorkers: 4},
 		},
 	}
+}
+
+// client builds one stress client in the dev profile, or in production when
+// keys are set.
+func (s *stress) client(t *testing.T) *Client {
+	t.Helper()
+	cfg := s.config()
+	if s.kem == nil {
+		return newDev(t, cfg)
+	}
+	cfg.Profile = ProfileProduction
+	cfg.KEMKeys = []*KEMKey{s.kem}
+	cfg.CurrentKEM = s.kem.ID
+	cfg.Signer = s.signer
+	client, err := New(testPool, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = client.Stop(c)
+	})
+	return client
 }
 
 func (s *stress) remember(kind string, id int64) {
@@ -558,10 +594,14 @@ func (s *stress) check(t *testing.T, ctx context.Context) {
 	if n := q(`SELECT count(*) FROM cleat_job c JOIN cleat_job cc ON cc.dead_letter_of = c.id WHERE c.queue = 'dead'`); n != 0 {
 		t.Errorf("%d dead-letter copies were copied again", n)
 	}
+	if n := q(`SELECT count(*) FROM cleat_job WHERE errors::text LIKE '%verification failed%'`); n != 0 {
+		t.Errorf("%d jobs failed signature or envelope verification", n)
+	}
 	if n := q(`SELECT count(*) FROM cleat_job WHERE kind = 'ghost'`); n != 0 || s.ghostRan.Load() != 0 {
 		t.Errorf("rolled-back inserts exist (%d rows) or ran (%d)", n, s.ghostRan.Load())
 	}
-	if n := q(`SELECT count(*) FROM (SELECT args->>'u' FROM cleat_job WHERE kind = 'uniq' GROUP BY 1 HAVING count(*) <> 1) d`); n != 0 {
+	// Arguments are sealed in production, so group by the uniqueness digest there.
+	if n := q(`SELECT count(*) FROM (SELECT coalesce(args->>'u', encode(args_digest, 'hex')) FROM cleat_job WHERE kind = 'uniq' GROUP BY 1 HAVING count(*) <> 1) d`); n != 0 {
 		t.Errorf("%d unique values have more than one job", n)
 	}
 

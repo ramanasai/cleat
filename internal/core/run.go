@@ -84,14 +84,17 @@ func (c *Client) materialize(job storedJob) ([]byte, error) {
 	if signer == nil {
 		return nil, failedVerify(nil)
 	}
-	payload := signingPayload(signFields{
+	fields := signFields{
 		id: job.ID, kind: job.Kind, queue: job.Queue,
 		priority: job.Priority, maxAttempts: job.MaxAttempts,
 		scheduled: job.ScheduledAt.UTC().Truncate(time.Microsecond),
 		digest:    job.digest, ciphertext: job.ciphertext,
-	})
-	if err := signer.verify(payload, job.signature); err != nil {
-		return nil, failedVerify(err)
+	}
+	if err := signer.verify(signingPayload(fields), job.signature); err != nil {
+		// A row signed before version 2 verifies only while its schedule is unchanged.
+		if errV1 := signer.verify(signingPayloadV1(fields), job.signature); errV1 != nil {
+			return nil, failedVerify(err)
+		}
 	}
 	if job.kemKeyID == nil || job.kemParam == nil {
 		return nil, failedVerify(nil)

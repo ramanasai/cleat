@@ -42,10 +42,16 @@ func TestControlCharactersCannotShiftTheSignature(t *testing.T) {
 	signedAs.ciphertext = env.ciphertext
 	shifted := signedAs
 	shifted.kind, shifted.queue = "a", "b\nc"
-	if !bytes.Equal(signingPayload(signedAs), signingPayload(shifted)) {
-		t.Fatal("expected the two field splits to sign the same bytes")
+	// Version 2 length-prefixes its fields, so the two splits differ.
+	if bytes.Equal(signingPayload(signedAs), signingPayload(shifted)) {
+		t.Fatal("version 2 signs both field splits the same")
 	}
-	sig, err := signer.sign(signingPayload(signedAs))
+	// Version 1 joined fields with newlines, so a legacy row is still exposed.
+	// The worker's control-character check is what rejects it.
+	if !bytes.Equal(signingPayloadV1(signedAs), signingPayloadV1(shifted)) {
+		t.Fatal("expected the two field splits to sign the same version 1 bytes")
+	}
+	sig, err := signer.sign(signingPayloadV1(signedAs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,4 +88,43 @@ func FuzzSigningFieldsAreUnambiguous(f *testing.F) {
 			t.Fatalf("(%q,%q) and (%q,%q) sign the same bytes", kind1, q1, kind2, q2)
 		}
 	})
+}
+
+// A row signed with version 1 before the upgrade still opens while its
+// schedule is unchanged, and fails once the schedule moved.
+func TestVersion1SignatureStillVerifies(t *testing.T) {
+	key, err := NewKEMKey768("k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewSigner("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(testPool, Config{Profile: ProfileProduction, KEMKeys: []*KEMKey{key}, CurrentKEM: key.ID, Signer: signer, InsertOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := sealArgs(key, []byte(`{"to":"ada"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	when := time.Now().UTC().Truncate(time.Microsecond)
+	fields := signFields{id: 9, kind: "send", queue: "default", priority: 1, maxAttempts: 3, scheduled: when, ciphertext: env.ciphertext}
+	sig, err := signer.sign(signingPayloadV1(fields))
+	if err != nil {
+		t.Fatal(err)
+	}
+	param, sigParam := env.param, ParamMLDSA65
+	job := storedJob{ciphertext: env.ciphertext, nonce: env.nonce, kemParam: &param, kemKeyID: &env.keyID,
+		kemCiphertext: env.kem, sigParam: &sigParam, sigKeyID: &signer.ID, signature: sig}
+	job.ID, job.Kind, job.Queue, job.Priority, job.MaxAttempts, job.ScheduledAt = 9, "send", "default", 1, 3, when
+	plain, err := client.materialize(job)
+	if err != nil || string(plain) != `{"to":"ada"}` {
+		t.Fatalf("version 1 row: %s, %v", plain, err)
+	}
+	job.ScheduledAt = when.Add(time.Second)
+	if _, err := client.materialize(job); err == nil {
+		t.Fatal("version 1 row opened after its schedule moved")
+	}
 }

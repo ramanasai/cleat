@@ -37,13 +37,17 @@ A production insert, in the same transaction as the row:
 3. Encapsulate a fresh shared secret to the current ML-KEM key.
 4. Derive a 32-byte AES-256-GCM key with HKDF-SHA256, info `cleat-job-args-v1`.
 5. Seal the canonical arguments. The row stores `kem_param`, `kem_key_id`, the encapsulation ciphertext, the nonce, and the ciphertext. `args` is null.
-6. After the job id exists, sign a versioned payload with ML-DSA-65 under the context string `cleat-job-v1`, then store `sig_param`, `sig_key_id`, and the signature.
+6. After the job id exists, sign the version 2 payload with ML-DSA-65 under the context string `cleat-job-v1`, then store `sig_param`, `sig_key_id`, and the signature.
 
-The signed payload is the job id, kind, queue, priority, max attempts, scheduled time in Unix nanoseconds, uniqueness digest, and ciphertext. Scheduled times are truncated to microseconds so the stored `timestamptz` matches the signature. The fields are joined with newlines, so `kind` and `queue` may not contain a newline or any other control character. Insert rejects them, and a worker refuses to open a row that has one. Without that rule, someone who can write to the database could move a newline from `kind` into `queue` and keep a valid signature.
+The version 2 payload starts with `cleat-job-v2`, followed by the job id, kind, queue, priority, max attempts, uniqueness digest, and ciphertext. Each field is length-prefixed, so no boundary between fields can move. It covers only fields that never change after insert.
+
+Version 1, used before this release, also covered the scheduled time and joined its fields with newlines. Retry, snooze, shutdown requeue, rescue, and `Retry` all move `scheduled_at`, so under version 1 every production job that did not succeed on its first attempt failed verification on every later one. A worker still accepts a version 1 signature, so rows signed before the upgrade open while their `scheduled_at` is unchanged. A version 1 row that was already rescheduled cannot be verified; insert it again.
+
+`kind` and `queue` may not contain a newline or any other control character. Insert rejects them, and a worker refuses to open a row that has one, which keeps a version 1 row from having a newline moved from `kind` into `queue`.
 
 Every other column is outside the signature, and a change to it is not a verification failure:
 
-- State, attempt, `attempted_at`, `attempted_by`, `errors`, `job_output`, `checkpoint`, and the uniqueness columns, which change while the job runs.
+- State, attempt, `scheduled_at`, `attempted_at`, `attempted_by`, `errors`, `job_output`, `checkpoint`, and the uniqueness columns, which change while the job runs.
 - The nonce and the ML-KEM columns (`kem_param`, `kem_key_id`, the encapsulation ciphertext). Changing them cannot produce chosen plaintext, because the signed ciphertext would have to open under a different key. It only makes the job fail to open.
 - Workflow and routing columns: `workflow_id`, `task_name`, `depends_on`, `after_failed`, `wait_signal`, `timeout_ns`, `deadline_at`, `sequence_key`, `batch_id`, `tags`, `dead_letter_of`, and `partition_args`. `partition_args` is a readable copy of the argument fields named in `ByArgs`.
 

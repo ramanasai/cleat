@@ -27,6 +27,8 @@ Schema objects use the `cleat_` prefix. Do not add a second database driver, a w
 
 The zero `Profile` is production and must fail closed without a current ML-KEM key and an ML-DSA-65 signer. `ProfileDev` is plaintext and must be set explicitly.
 
+The signature (`signingPayload`, version 2) covers only columns that never change after insert. Do not add a column that any code path updates, such as `scheduled_at`, `state`, or `attempt`, or every job that passes through that path will fail verification. A production test of a new path must take a job past its first attempt.
+
 Use only the Go standard library: `crypto/mlkem`, `crypto/mldsa`, AES-256-GCM, and HKDF-SHA256. Do not add a third-party post-quantum module. Job arguments are the sealed field. `job_output`, checkpoints, signal payloads, durable schedule arguments, and partition values stay readable.
 
 ## Postgres
@@ -66,7 +68,7 @@ A test for a concurrency rule must overlap two transactions, for example by hold
 Longer checks, run before calling a change done:
 
 - `go test -race -count=2 ./...`
-- `CLEAT_STRESS=1 CLEAT_STRESS_FOR=2m go test -run TestStressInvariants -v ./internal/core/` runs three clients with every feature mixed and checks the invariants at the end. Add `CLEAT_STRESS_TRACE=1` to log what is still open while it drains.
+- `CLEAT_STRESS=1 CLEAT_STRESS_FOR=2m go test -run TestStressInvariants -v ./internal/core/` runs three clients with every feature mixed and checks the invariants at the end. Add `CLEAT_STRESS_TRACE=1` to log what is still open while it drains. Run it once more with `CLEAT_STRESS_PROFILE=production`, which seals and signs every job: the dev profile never verifies a signature, so a bug in the production path is invisible there.
 - Fuzz the pure functions with `go test -fuzz FuzzJSON -fuzztime 2m ./internal/canon/`, and in `internal/core` with `CLEAT_NO_DB=1` so fuzz workers do not each start a database: `FuzzSigningFieldsAreUnambiguous`, `FuzzSequenceKey`. Keep any failing input the fuzzer writes under `testdata/fuzz/`.
 
 When you check a test by temporarily reverting a fix, back up each file first and restore it after every run, and give each run a `-timeout`. In zsh, `for f in $LIST` does not split a variable, so loop over literal names. Confirm the fixed code is back before you report.

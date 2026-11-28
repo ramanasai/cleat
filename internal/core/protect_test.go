@@ -604,3 +604,124 @@ func TestProductionWorkflowPassesOutput(t *testing.T) {
 		t.Fatalf("%d workflow rows stored plaintext arguments", plain)
 	}
 }
+
+// Retry, snooze, rescue, and Retry() all move scheduled_at. A production job
+// must still verify and run after each of them.
+func TestProductionJobSurvivesReschedule(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	key, err := NewKEMKey768("k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewSigner("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	runs := map[string][]int{}
+	snoozed := map[int64]bool{}
+	workers := NewWorkers()
+	if err := workers.Add("flaky", func(_ context.Context, job *Job) error {
+		mu.Lock()
+		runs["flaky"] = append(runs["flaky"], job.Attempt)
+		mu.Unlock()
+		if job.Attempt == 1 {
+			return errors.New("first attempt fails")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := workers.Add("sleepy", func(_ context.Context, job *Job) error {
+		mu.Lock()
+		defer mu.Unlock()
+		runs["sleepy"] = append(runs["sleepy"], job.Attempt)
+		if !snoozed[job.ID] {
+			snoozed[job.ID] = true
+			return Snooze(20 * time.Millisecond)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The first attempt outlives RescueAfter, so the leader rescues it.
+	if err := workers.Add("stuck", func(ctx context.Context, job *Job) error {
+		if job.Attempt == 1 {
+			select {
+			case <-time.After(1500 * time.Millisecond):
+			case <-ctx.Done():
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Fails once with one attempt allowed, then Retry runs it again.
+	var retried atomic.Bool
+	if err := workers.Add("once", func(context.Context, *Job) error {
+		if !retried.Load() {
+			return errors.New("needs a manual retry")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(testPool, Config{
+		Profile: ProfileProduction, KEMKeys: []*KEMKey{key}, CurrentKEM: key.ID, Signer: signer,
+		Workers: workers, PollInterval: 15 * time.Millisecond, RescueAfter: 300 * time.Millisecond,
+		RetryDelay: func(int, error) time.Duration { return 20 * time.Millisecond },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = client.Stop(c)
+	})
+	flaky, err := client.Insert(ctx, "flaky", []byte(`{"n":1}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sleepy, err := client.Insert(ctx, "sleepy", []byte(`{"n":2}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuck, err := client.Insert(ctx, "stuck", []byte(`{"n":3}`), &InsertOpts{MaxAttempts: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	once, err := client.Insert(ctx, "once", []byte(`{"n":4}`), &InsertOpts{MaxAttempts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		state, _, _, _ := jobRow(t, once.ID)
+		return state == StateDiscarded
+	})
+	retried.Store(true)
+	if err := client.Retry(ctx, once.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{flaky.ID, sleepy.ID, stuck.ID, once.ID} {
+		waitFor(t, 5*time.Second, func() bool {
+			state, _, _, _ := jobRow(t, id)
+			return state == StateCompleted || state == StateDiscarded
+		})
+		var state, errs string
+		if err := testPool.QueryRow(ctx, `SELECT state::text, errors::text FROM cleat_job WHERE id = $1`, id).Scan(&state, &errs); err != nil {
+			t.Fatal(err)
+		}
+		if state != StateCompleted {
+			t.Errorf("job %d ended %s, errors %s", id, state, errs)
+		}
+	}
+	// The stuck job must have been rescued and verified again on a later attempt.
+	if _, attempt, _, _ := jobRow(t, stuck.ID); attempt < 2 {
+		t.Errorf("stuck job finished on attempt %d, so rescue was not exercised", attempt)
+	}
+}

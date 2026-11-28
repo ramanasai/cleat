@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -622,7 +623,31 @@ type signFields struct {
 	ciphertext  []byte
 }
 
+// signingPayload is the version 2 encoding that new rows are signed with. It
+// covers only fields that never change after insert: id, kind, queue,
+// priority, max attempts, uniqueness digest, and ciphertext. The schedule is
+// left out because retry, snooze, requeue, rescue, and Retry all move it.
+// Each field is length-prefixed, so no boundary between fields can shift.
 func signingPayload(in signFields) []byte {
+	buf := []byte("cleat-job-v2")
+	field := func(b []byte) {
+		buf = binary.AppendUvarint(buf, uint64(len(b)))
+		buf = append(buf, b...)
+	}
+	field(strconv.AppendInt(nil, in.id, 10))
+	field([]byte(in.kind))
+	field([]byte(in.queue))
+	field(strconv.AppendInt(nil, int64(in.priority), 10))
+	field(strconv.AppendInt(nil, int64(in.maxAttempts), 10))
+	field(in.digest)
+	field(in.ciphertext)
+	return buf
+}
+
+// signingPayloadV1 is the encoding rows were signed with before version 2. It
+// also covered the scheduled time, so a v1 row verifies only while its
+// scheduled_at is unchanged. It is kept to verify those rows, never to sign.
+func signingPayloadV1(in signFields) []byte {
 	buf := fmt.Appendf(nil, "cleat-job-v1\n%d\n%s\n%s\n%d\n%d\n%d\n",
 		in.id, in.kind, in.queue, in.priority, in.maxAttempts, in.scheduled.UTC().UnixNano())
 	buf = append(buf, in.digest...)
