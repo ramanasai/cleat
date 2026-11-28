@@ -1,2 +1,5 @@
 # Local research notes; not part of the product repo
 research/
+
+# macOS
+.DS_Store

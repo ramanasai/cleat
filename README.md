@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-wordmark-dark.svg">
+    <img src="docs/assets/logo-wordmark-light.svg" alt="cleat" width="420">
+  </picture>
+</p>
+
 # Cleat
 
 Cleat is an in-process PostgreSQL job queue for Go 1.27.4. The application inserts jobs through a [pgx](https://github.com/jackc/pgx) pool or an existing transaction, and workers in the same process fetch them with `FOR UPDATE SKIP LOCKED`. There is no separate queue service and no Redis.
