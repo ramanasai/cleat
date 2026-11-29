@@ -56,7 +56,7 @@ func TestMigrateIntoAnotherSchemaConcurrently(t *testing.T) {
 	if err := testPool.QueryRow(ctx, `SELECT to_regclass('`+name+`.cleat_job')::text`).Scan(&job); err != nil {
 		t.Fatal(err)
 	}
-	if versions != 9 || job == nil {
+	if versions != 10 || job == nil {
 		t.Fatalf("versions %d, cleat_job %v", versions, job)
 	}
 }

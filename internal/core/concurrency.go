@@ -86,6 +86,11 @@ func (c *Client) publishRules(ctx context.Context) error {
 	}
 	now := c.now()
 	for name, q := range c.cfg.Queues {
+		if q.RescueAfter > 0 {
+			if err := c.storeRescueAfter(ctx, name, q.RescueAfter, now); err != nil {
+				return err
+			}
+		}
 		if q.Concurrency == nil {
 			continue
 		}
@@ -329,4 +334,30 @@ func partitionMaterial(canonical []byte, keys []string) ([]byte, error) {
 		obj[key] = lookupJSON(canonical, key)
 	}
 	return json.Marshal(obj)
+}
+
+// SetRescueAfter stores how long a job on queue may run before the leader
+// rescues it. Zero clears the queue's value, so the leader's Config.RescueAfter
+// applies again.
+func (c *Client) SetRescueAfter(ctx context.Context, queue string, d time.Duration) error {
+	if _, err := validQueue(queue); err != nil || queue == "" {
+		return fmt.Errorf("cleat: invalid queue %q", queue)
+	}
+	if d < 0 {
+		return errors.New("cleat: rescue threshold must not be negative")
+	}
+	return c.storeRescueAfter(ctx, queue, d, c.now())
+}
+
+func (c *Client) storeRescueAfter(ctx context.Context, queue string, d time.Duration, now time.Time) error {
+	var ns any
+	if d > 0 {
+		ns = d.Nanoseconds()
+	}
+	_, err := c.pool.Exec(ctx, `
+		INSERT INTO cleat_queue (name, created_at, updated_at, rescue_after_ns)
+		VALUES ($1, $2, $2, $3)
+		ON CONFLICT (name) DO UPDATE SET updated_at = EXCLUDED.updated_at, rescue_after_ns = EXCLUDED.rescue_after_ns`,
+		queue, now, ns)
+	return err
 }

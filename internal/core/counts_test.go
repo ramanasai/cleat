@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,7 +21,8 @@ func TestCountsByQueue(t *testing.T) {
 		t.Fatalf("queues %d", len(got))
 	}
 	assertCount(t, got[0], QueueCount{Queue: DefaultQueue, Scheduled: 1, Cancelled: 1})
-	assertCount(t, got[1], QueueCount{Queue: "idle"})
+	// "idle" exists only because it was paused, so it reports paused.
+	assertCount(t, got[1], QueueCount{Queue: "idle", Paused: true})
 	assertCount(t, got[2], QueueCount{Queue: "mail", Running: 1, Discarded: 1})
 	assertCountFilters(t, client)
 }
@@ -82,5 +84,69 @@ func assertCount(t *testing.T, got, want QueueCount) {
 	t.Helper()
 	if got != want {
 		t.Fatalf("count %+v, want %+v", got, want)
+	}
+}
+
+// Counts reports whether each queue is paused.
+func TestCountsReportPaused(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	client := newDev(t, Config{InsertOnly: true})
+	for _, q := range []string{"a", "b"} {
+		if _, err := client.Insert(ctx, "k", []byte(`{}`), &InsertOpts{Queue: q}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := client.Pause(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	paused := func() map[string]bool {
+		counts, err := client.Counts(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, c := range counts {
+			out[c.Queue] = c.Paused
+		}
+		return out
+	}
+	if got := paused(); !got["a"] || got["b"] {
+		t.Fatalf("paused %v, want a only", got)
+	}
+	if err := client.Resume(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := paused(); got["a"] || got["b"] {
+		t.Fatalf("paused after resume %v", got)
+	}
+}
+
+// A job with no errors reports nil Errors, not an empty JSON array.
+func TestRecordErrorsNilWhenEmpty(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	client := newDev(t, Config{InsertOnly: true})
+	res, err := client.Insert(ctx, "k", []byte(`{}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := client.Load(ctx, res.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Errors != nil {
+		t.Fatalf("Errors = %q, want nil", rec.Errors)
+	}
+	if _, err := testPool.Exec(ctx, `
+		UPDATE cleat_job SET errors = '[{"at":"2026-01-01T00:00:00Z","error":"boom"}]' WHERE id = $1`, res.ID); err != nil {
+		t.Fatal(err)
+	}
+	list, err := client.List(ctx, nil)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list %v %v", list, err)
+	}
+	if !strings.Contains(string(list[0].Errors), "boom") {
+		t.Fatalf("Errors = %q", list[0].Errors)
 	}
 }

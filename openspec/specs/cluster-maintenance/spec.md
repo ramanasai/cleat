@@ -30,7 +30,7 @@ The system SHALL elect one leader per database schema with a renewable lease. Wh
 - **THEN** it no longer runs maintenance
 
 ### Requirement: Rescue abandoned jobs
-The system SHALL make a job that stays running past the rescue threshold eligible to run again. The abandoned attempt MUST be recorded as an error and MUST count toward the attempt limit. Rescue MUST NOT change a job that finished or was claimed again after the leader found it.
+The system SHALL make a job that stays running past the rescue threshold eligible to run again. A queue MAY set its own threshold, stored with the queue, and that threshold SHALL apply to jobs on that queue whichever client leads. A queue without one SHALL use the leader's configured threshold. The abandoned attempt MUST be recorded as an error and MUST count toward the attempt limit. Rescue MUST NOT change a job that finished or was claimed again after the leader found it.
 
 #### Scenario: Dead worker loses the job
 - **WHEN** a job stays running longer than the rescue threshold because its worker is gone
@@ -39,6 +39,10 @@ The system SHALL make a job that stays running past the rescue threshold eligibl
 #### Scenario: Job moved on before rescue
 - **WHEN** the leader finds a stuck job, and that job completes or is claimed again before the rescue write
 - **THEN** the rescue leaves the job unchanged
+
+#### Scenario: Queue with its own threshold
+- **WHEN** one queue sets a shorter threshold than the leader and another queue sets a longer one
+- **THEN** a job on each queue is rescued after its own queue's threshold
 
 ### Requirement: Retention
 The system SHALL delete completed jobs after the completed retention horizon, which defaults to 24 hours. Cancelled and discarded jobs SHALL use their own configured horizons. The system MUST NOT delete pending jobs by retention. The system MUST NOT delete a task of a workflow that is still open. A finalized workflow with no remaining tasks SHALL be deleted with its signals after the completed retention horizon.

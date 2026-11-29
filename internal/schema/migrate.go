@@ -29,6 +29,7 @@ var migrations = []migration{
 	{version: 7, file: "007_hot_path_indexes.sql"},
 	{version: 8, file: "008_rule_source.sql"},
 	{version: 9, file: "009_open_gate_indexes.sql"},
+	{version: 10, file: "010_queue_rescue_after.sql"},
 }
 
 // Migrate applies each version in its own transaction. A second call is a no-op.

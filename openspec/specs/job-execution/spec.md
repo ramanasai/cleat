@@ -88,7 +88,7 @@ A transaction that stores a due job as `available` SHALL notify listening worker
 - **THEN** the client listens again on a new connection and still wakes on the next commit
 
 ### Requirement: Read and retry
-The system SHALL load one job by id and list jobs filtered by queue, state, kind, and tags. Retry SHALL move a discarded job to `available`, clear its attempt count, and keep its error history. Retry MUST reject a workflow task. Wait SHALL block until the job is completed, cancelled, or discarded. When Wait has seen an ephemeral job outside a workflow and that row is then deleted, Wait SHALL report it completed.
+The system SHALL load one job by id and list jobs filtered by queue, state, kind, and tags. A job with no recorded errors SHALL report no errors rather than an empty list. Retry SHALL move a discarded job to `available`, clear its attempt count, and keep its error history. Retry MUST reject a workflow task. Wait SHALL block until the job is completed, cancelled, or discarded. When Wait has seen an ephemeral job outside a workflow and that row is then deleted, Wait SHALL report it completed.
 
 #### Scenario: Discarded job runs again
 - **WHEN** a caller retries a discarded job
@@ -102,8 +102,12 @@ The system SHALL load one job by id and list jobs filtered by queue, state, kind
 - **WHEN** a caller waits on an ephemeral job and the job completes and is deleted
 - **THEN** Wait returns completed
 
+#### Scenario: Job without errors
+- **WHEN** a caller loads a job that has never failed
+- **THEN** its errors are empty, not an empty JSON array
+
 ### Requirement: Queue counts
-The system SHALL count jobs by queue and state. A queue named only on `cleat_queue` SHALL appear with zero jobs. A queue that has jobs and no queue row SHALL appear. An empty filter SHALL return every such queue, ordered by name. A queue filter SHALL return that queue only.
+The system SHALL count jobs by queue and state, and SHALL report whether each queue is paused. A queue named only on `cleat_queue` SHALL appear with zero jobs. A queue that has jobs and no queue row SHALL appear. An empty filter SHALL return every such queue, ordered by name. A queue filter SHALL return that queue only.
 
 #### Scenario: Empty queue is listed
 - **WHEN** a queue row exists and no job uses that queue
@@ -112,6 +116,10 @@ The system SHALL count jobs by queue and state. A queue named only on `cleat_que
 #### Scenario: Filter one queue
 - **WHEN** the caller counts one queue
 - **THEN** other queues are omitted
+
+#### Scenario: Paused queue is reported
+- **WHEN** a queue is paused
+- **THEN** its count says it is paused, and says so no longer after it is resumed
 
 ### Requirement: Activity hooks
 The system SHALL invoke a configured insert hook after a job row is written, an error hook after a handler failure is stored, and a completion hook after a successful completion commits. A panic in a hook MUST NOT change the job's stored outcome.

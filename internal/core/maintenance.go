@@ -163,18 +163,23 @@ func (c *Client) rescue(ctx context.Context) error {
 		return nil
 	}
 	now := c.now()
-	jobs, err := c.stuckJobs(ctx, now.Add(-c.cfg.RescueAfter))
+	jobs, err := c.stuckJobs(ctx, now)
 	if err != nil {
 		return err
 	}
 	return c.rescueJobs(ctx, jobs, now)
 }
 
-func (c *Client) stuckJobs(ctx context.Context, cutoff time.Time) ([]stuckJob, error) {
+// stuckJobs finds running jobs older than their queue's rescue threshold, or
+// this client's Config.RescueAfter when the queue sets none.
+func (c *Client) stuckJobs(ctx context.Context, now time.Time) ([]stuckJob, error) {
 	rows, err := c.pool.Query(ctx, `
-		SELECT id, attempt, max_attempts, unique_fingerprint, unique_states::text, workflow_id
-		FROM cleat_job
-		WHERE state = 'running' AND attempted_at < $1`, cutoff)
+		SELECT j.id, j.attempt, j.max_attempts, j.unique_fingerprint, j.unique_states::text, j.workflow_id
+		FROM cleat_job AS j
+		LEFT JOIN cleat_queue AS q ON q.name = j.queue
+		WHERE j.state = 'running'
+		  AND j.attempted_at < $1::timestamptz - COALESCE(q.rescue_after_ns, $2) / 1000 * interval '1 microsecond'`,
+		now, c.cfg.RescueAfter.Nanoseconds())
 	if err != nil {
 		return nil, err
 	}

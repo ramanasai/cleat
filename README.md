@@ -49,7 +49,7 @@ if err := cleat.Migrate(ctx, pool); err != nil {
 }
 ```
 
-`Migrate` is idempotent and safe to run from several processes at once. Versions 1 through 9 each commit in their own transaction. Version 1 is the queue, version 2 is the production envelope, version 3 is orchestration, version 4 is workflow failure paths and deadlines, version 5 indexes workflow task names, version 6 adds tags, version 7 adds indexes for claiming and retention, version 8 records where a stored concurrency rule came from, and version 9 adds indexes on open sequence and batch rows. See [Operations](docs/operations.md#schema) for the full list.
+`Migrate` is idempotent and safe to run from several processes at once. Versions 1 through 10 each commit in their own transaction. Version 1 is the queue, version 2 is the production envelope, version 3 is orchestration, version 4 is workflow failure paths and deadlines, version 5 indexes workflow task names, version 6 adds tags, version 7 adds indexes for claiming and retention, version 8 records where a stored concurrency rule came from, version 9 adds indexes on open sequence and batch rows, and version 10 adds a per-queue rescue threshold. See [Operations](docs/operations.md#schema) for the full list.
 
 ## Dev client
 

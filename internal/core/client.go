@@ -91,6 +91,11 @@ type QueueConfig struct {
 	CompletedRetention time.Duration
 	CancelledRetention time.Duration
 	DiscardedRetention time.Duration
+	// RescueAfter replaces Config.RescueAfter for running jobs on this queue.
+	// It is stored on the queue when the client starts, so the leader applies
+	// it even when the leader does not work this queue. Zero leaves any stored
+	// value in place; SetRescueAfter changes or clears it.
+	RescueAfter time.Duration
 	// Tags limits fetch to jobs that share at least one tag.
 	// Empty fetches every job on the queue, including jobs with no tags.
 	Tags []string
@@ -395,6 +400,9 @@ func checkQueue(name string, q QueueConfig) error {
 	}
 	if q.MaxWorkers < 1 {
 		return fmt.Errorf("cleat: queue %q needs at least one worker", name)
+	}
+	if q.RescueAfter < 0 {
+		return fmt.Errorf("cleat: queue %q rescue threshold must not be negative", name)
 	}
 	if _, err := validTags(q.Tags); err != nil {
 		return err

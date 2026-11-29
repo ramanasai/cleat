@@ -112,7 +112,7 @@ _, err = client.Insert(ctx, "send-email", args, &cleat.InsertOpts{Queue: "mail"}
 
 ## Queue depth
 
-`Counts` reports how many jobs each queue holds in each state. A nil `CountOpts` returns every queue that has a row in `cleat_queue` or a job, ordered by name. A queue that was paused and has no jobs comes back with zeros. A queue that exists only because a job was inserted on it is included. `CountOpts.Queue` returns that queue only. An unknown name returns an empty slice.
+`Counts` reports how many jobs each queue holds in each state. A nil `CountOpts` returns every queue that has a row in `cleat_queue` or a job, ordered by name. A queue that was paused and has no jobs comes back with zeros. A queue that exists only because a job was inserted on it is included. `CountOpts.Queue` returns that queue only. An unknown name returns an empty slice. `Paused` is true while `Pause` holds the queue, so a UI can render its Pause and Resume control from `Counts` alone.
 
 ```go
 counts, err := client.Counts(ctx, nil)
@@ -123,6 +123,7 @@ for _, row := range counts {
     _ = row.Queue
     _ = row.Available
     _ = row.Running
+    _ = row.Paused
 }
 
 mail, err := client.Counts(ctx, &cleat.CountOpts{Queue: "mail"})
@@ -201,7 +202,7 @@ Set `Durable` and a `Name` of 1 to 127 characters to store the next run in `clea
 
 ## Reading a job
 
-`Load` reads one job by id. A missing id returns an error. `List` reads jobs, newest `id` first. A nil `ListOpts` returns the newest 100. Set `Limit` from 1 to 1000 to change that. `Queue`, `State`, and `Kind` are optional exact filters. An empty filter matches every value. `Tags` matches a job that shares at least one label. `State` is one of `available`, `scheduled`, `running`, `retryable`, `completed`, `cancelled`, `discarded`, or `pending`.
+`Load` reads one job by id. A missing id returns an error. `Record.Errors` is the JSON array of recorded failures, or nil when the job has none. `List` reads jobs, newest `id` first. A nil `ListOpts` returns the newest 100. Set `Limit` from 1 to 1000 to change that. `Queue`, `State`, and `Kind` are optional exact filters. An empty filter matches every value. `Tags` matches a job that shares at least one label. `State` is one of `available`, `scheduled`, `running`, `retryable`, `completed`, `cancelled`, `discarded`, or `pending`.
 
 `Record.Args` is plaintext, or the opened envelope when this client can open it. A sealed row this client cannot open has nil `Args`. Compare the JSON as JSON. Postgres reformats it, so `{"n":1}` comes back as `{"n": 1}`.
 

@@ -75,7 +75,7 @@ cleat runs every job **at least once**, not exactly once. A job runs again when:
 - the process died or lost its connection while the handler was running, so the leader rescued the job after `RescueAfter`;
 - a handler legitimately took longer than `RescueAfter`. There is no heartbeat, so the leader cannot tell a slow handler from a dead one.
 
-So write handlers that are safe to repeat. For example, check whether the email was already sent before you send it, or write with an idempotency key. Set `RescueAfter` comfortably above your slowest handler. To keep a database write in step with completion, do it in the complete callback, which runs in the same transaction that marks the job `completed`.
+So write handlers that are safe to repeat. For example, check whether the email was already sent before you send it, or write with an idempotency key. Set `RescueAfter` comfortably above your slowest handler, and give a queue of slow jobs its own `QueueConfig.RescueAfter` so the other queues are still rescued quickly. To keep a database write in step with completion, do it in the complete callback, which runs in the same transaction that marks the job `completed`.
 
 `Cancel` on a running job does not interrupt its handler. The handler runs to the end, and its result is dropped.
 

@@ -221,3 +221,68 @@ func TestLeaderStepsDownWhenLeaseLapses(t *testing.T) {
 		t.Fatal("still acting as leader after the lease lapsed")
 	}
 }
+
+// A queue's own rescue threshold overrides the leader's, whether it came from
+// SetRescueAfter or from another client's QueueConfig. Clearing it restores
+// the leader's threshold.
+func TestPerQueueRescueAfter(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	leader := newDev(t, Config{RescueAfter: time.Hour})
+	if ok, err := leader.elect(ctx); err != nil || !ok {
+		t.Fatalf("elect %v %v", ok, err)
+	}
+	// Another client works "downloads" with a long threshold and publishes it on Start.
+	downloads := newDev(t, Config{Queues: map[string]QueueConfig{"downloads": {MaxWorkers: 1, RescueAfter: 20 * time.Minute}}})
+	if err := downloads.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var stored int64
+	if err := testPool.QueryRow(ctx, `SELECT rescue_after_ns FROM cleat_queue WHERE name = 'downloads'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if time.Duration(stored) != 20*time.Minute {
+		t.Fatalf("stored rescue threshold %v", time.Duration(stored))
+	}
+	if err := leader.SetRescueAfter(ctx, "scans", 200*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	running := func(queue string, age time.Duration) int64 {
+		var id int64
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO cleat_job (state, attempt, max_attempts, kind, queue, scheduled_at, attempted_at, args)
+			VALUES ('running', 1, 5, 'k', $1, now(), now() - $2::bigint * interval '1 microsecond', '{}') RETURNING id`,
+			queue, age.Microseconds()).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	scan := running("scans", time.Second)            // past its own 200ms
+	download := running("downloads", 10*time.Minute) // inside its own 20m
+	other := running("other", time.Second)           // inside the leader's 1h
+	if err := leader.rescue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[int64]string{scan: StateRetryable, download: StateRunning, other: StateRunning} {
+		if state, _, _, _ := jobRow(t, id); state != want {
+			t.Errorf("job %d is %s, want %s", id, state, want)
+		}
+	}
+	// Clearing the scans threshold puts it back on the leader's hour.
+	if err := leader.SetRescueAfter(ctx, "scans", 0); err != nil {
+		t.Fatal(err)
+	}
+	again := running("scans", time.Second)
+	if err := leader.rescue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, _, _, _ := jobRow(t, again); state != StateRunning {
+		t.Errorf("after clearing, job %d is %s, want running", again, state)
+	}
+	if err := leader.SetRescueAfter(ctx, "scans", -time.Second); err == nil {
+		t.Error("negative threshold accepted")
+	}
+	if _, err := New(testPool, Config{Profile: ProfileDev, Queues: map[string]QueueConfig{"q": {MaxWorkers: 1, RescueAfter: -time.Second}}}); err == nil {
+		t.Error("negative QueueConfig.RescueAfter accepted")
+	}
+}

@@ -20,7 +20,7 @@ func TestMigrateTwiceAndConstraints(t *testing.T) {
 	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM cleat_migration`).Scan(&versions); err != nil {
 		t.Fatal(err)
 	}
-	if versions != 9 {
+	if versions != 10 {
 		t.Fatalf("versions = %d", versions)
 	}
 	for _, name := range []string{"cleat_job_fetch", "cleat_job_task", "cleat_job_tags"} {

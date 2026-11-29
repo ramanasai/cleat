@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -52,6 +53,8 @@ type QueueCount struct {
 	Cancelled int
 	Discarded int
 	Pending   int
+	// Paused is true while Pause holds the queue.
+	Paused bool
 }
 
 // CountOpts selects which queues to count. A nil value counts every queue.
@@ -73,7 +76,8 @@ SELECT n.queue,
 	count(*) FILTER (WHERE j.state = 'completed'),
 	count(*) FILTER (WHERE j.state = 'cancelled'),
 	count(*) FILTER (WHERE j.state = 'discarded'),
-	count(*) FILTER (WHERE j.state = 'pending')
+	count(*) FILTER (WHERE j.state = 'pending'),
+	COALESCE((SELECT q.paused_at IS NOT NULL FROM cleat_queue q WHERE q.name = n.queue), false)
 FROM names n
 LEFT JOIN cleat_job j ON j.queue = n.queue
 WHERE ($1 = '' OR n.queue = $1)
@@ -102,7 +106,7 @@ func (c *Client) Counts(ctx context.Context, opts *CountOpts) ([]QueueCount, err
 		var row QueueCount
 		if err := rows.Scan(
 			&row.Queue, &row.Available, &row.Scheduled, &row.Running, &row.Retryable,
-			&row.Completed, &row.Cancelled, &row.Discarded, &row.Pending,
+			&row.Completed, &row.Cancelled, &row.Discarded, &row.Pending, &row.Paused,
 		); err != nil {
 			return nil, err
 		}
@@ -302,6 +306,11 @@ func (c *Client) scanRecord(row recordScan) (*Record, error) {
 		tags = []string{}
 	}
 	rec.Tags = tags
+	// A job with no errors stores an empty JSON array. Report that as nil, so
+	// len(rec.Errors) == 0 means there is nothing to show.
+	if string(bytes.TrimSpace(rec.Errors)) == "[]" {
+		rec.Errors = nil
+	}
 	if workflowID != nil {
 		rec.WorkflowID = *workflowID
 	}

@@ -15,6 +15,7 @@
 | 7 | Partial indexes `cleat_job_due` for claiming and `cleat_job_finalized` for retention |
 | 8 | `concurrency_source` on `cleat_queue`: `api` for `SetConcurrency`, `config` for a rule stored from `QueueConfig` |
 | 9 | Partial indexes `cleat_job_sequence_open` on open sequence rows and `cleat_job_batch_pending` on pending batch members |
+| 10 | `rescue_after_ns` on `cleat_queue`: a queue's own rescue threshold |
 
 | Relation | Role |
 | --- | --- |
@@ -63,6 +64,18 @@ Only the leader rescues stuck jobs, deletes expired rows, and inserts periodic j
 A job still `running` with `attempted_at` older than `RescueAfter` (default 5 minutes) is taken back by the leader. The attempt already counted when the job was claimed. The error `abandoned` is appended. If attempts remain, the job becomes `retryable` and due immediately. If the attempt limit is exhausted, it is discarded. Rescue leaves a job alone if it completed or was claimed again after the leader found it.
 
 There is no heartbeat, so a handler that is slow but alive is rescued the same way as a dead one. A second worker may then run the job while the first is still going. When the first worker finishes, its result is dropped because the job now carries a newer attempt number. Set `RescueAfter` above your slowest handler.
+
+When one queue's handlers are much slower than the rest, give that queue its own threshold instead of raising the global one. `QueueConfig.RescueAfter` is stored on the queue row when the client starts, so the leader uses it even if the leader does not work that queue. A queue without a stored value uses the leader's `Config.RescueAfter`. `SetRescueAfter(ctx, queue, d)` changes the stored value without a redeploy, and `d = 0` clears it. A client whose `QueueConfig.RescueAfter` is zero leaves the stored value alone. When two clients configure different values, the last one to start wins.
+
+```go
+cleat.Config{
+    RescueAfter: 5 * time.Minute, // scans, index, and any queue without its own value
+    Queues: map[string]cleat.QueueConfig{
+        "downloads": {MaxWorkers: 2, RescueAfter: 20 * time.Minute},
+        "scans":     {MaxWorkers: 4},
+    },
+}
+```
 
 Retention deletes terminal rows whose `finalized_at` is older than the horizon, in batches of 5000 so one pass does not hold locks for long. A task of a workflow that is still open is kept until the workflow finalizes, because its pending siblings read its state and output:
 
